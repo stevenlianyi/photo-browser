@@ -11,7 +11,7 @@
 #   ② 地点归并得对不对**看界面看不出来**（DR-29）：114 张照片被归成 1 个地点
 #      还是 114 个，必须看**清单**。`--audit` 就是那份清单。
 #
-# 四个动作（互斥，一次只做一个）
+# 六个动作（互斥，一次只做一个）
 # ----------------------------
 #   --scan-dir            从 relPath 解析并填 `pb_photo.placeNameDir`
 #                         （缺省 **dry-run**：只报告将填多少行 + 完整采纳/排除清单；
@@ -19,6 +19,14 @@
 #   --audit               巡检报告（七项，本步的主要验收产物）
 #   --rebuild             全链路：scan-dir -> rebuildPlaces ->（可选）rebuildNameZh
 #   --photo <photoCode>   单张照片的地点解析过程（排障用）
+#   --refresh-name-zh     把 `nameSource='geo'` 的中文名按**当前数据文件**重算
+#                         （数据文件升级后把旧名从「河南省 · 涧西区」升成
+#                           「河南省 · 洛阳市 · 涧西区」；`manual` 行一律不碰；
+#                           缺省 dry-run，实跑加 --apply）
+#   --upgrade-dataset-names 把 `manual` 行里**旧两级**行政区名改成三级规范名
+#                         （当年从「省 · 区县」词表里选的，如「河南省 · 洛宁县」；
+#                           只改 `nameZh`，键/placeCode/override 一律不动；
+#                           同名区县映射不唯一时**不猜**、只报告；缺省 dry-run）
 #
 #   --rebuild-only        **只跑 rebuildPlaces**（等价于 `POST /api/places/rebuild`）。
 #                         发现「该填没填」时会**明确拒绝**并提示先跑 --scan-dir ——
@@ -63,11 +71,12 @@ _SRC_DIR = os.path.dirname(_HERE_DIR)                              # .../src
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
+from common import globalDefinition as comGD                      # noqa: E402
 from database.auto_generated import sqliteCommon as sqliteCommon  # noqa: E402
 from processor.place import dirNamePlace as dirNamePlace          # noqa: E402
 from processor.place import placeStore                            # noqa: E402
 
-_VERSION = "20261008"
+_VERSION = "20261128"
 
 #: `--audit` 里「地点清单」的打印条数上限（0 = 全部）。
 #: ⚠️ 默认全部：这份清单是给人**核对**的（DR-29：地点归得对不对必须看清单），
@@ -464,6 +473,191 @@ def _printFinalize(report: dict) -> None:
 
 
 # ============================================================
+# 三之二、--refresh-name-zh（数据文件升级后重算 geo 名）
+# ============================================================
+def doRefreshNameZh(apply: bool, dbFile: str) -> int:
+    """按**当前数据文件**重算 `nameSource='geo'` 行的中文名。
+
+    为什么需要它
+    ------------
+      `rebuildNameZh()` 的默认口径是「只填空、绝不覆盖」—— 于是数据文件升级
+      （2026-11-28 给区县补了市级名 `cn`）之后，老行会一直停在
+      「河南省 · 涧西区」。而 `geo` 名是**派生值**（与 photoCount 同类），
+      升级后本就该跟着变 —— 两种诉求都合理，所以做成**显式命令**：
+      自动流程永不触发，人看过 dry-run 再 --apply。
+      ⚠️ `nameSource='manual'`（用户起的名字）**一个都不碰**；
+      ⚠️ 算不出来（境外/无坐标/数据源缺失）时**保留旧值**，不会把名字清空。
+    """
+    from processor.place import placeNameZh as placeNameZh
+
+    report = placeNameZh.rebuildNameZh(dryRun=not apply, dbFile=dbFile or None,
+                                       refreshGeo=True)
+    print("模式              : %s" % ("**实跑（写库）**" if apply else "dry-run（未写库）"))
+    print("数据源            : %s" % (report.get("provider") or "(不可用)"))
+    if not report.get("ready"):
+        print("⚠️ 数据源不可用：这时刷新**不会**改任何行（保留旧值），")
+        print("   先确认 shapely 已装、china_district.json.gz 存在且是带市级名的新版。")
+    print("")
+    print("geo 行（nameSource='geo' 且已有名字）:")
+    print("  将改 / 已改       : %d" % report["refreshed"])
+    print("  保留（值没变或算不出）: %d" % report["refreshKept"])
+    print("  manual 行（受保护）   : %d（一条都不碰）" % report["manualRows"])
+    print("")
+    # ⚠️ 只打**刷新**样例：`samples` 里还混着「候选行算不出名字」的那批
+    #    （它们的 oldNameZh 是空的，打出来就是一行行「- -> -」，反而淹没真正的变化）
+    refreshSamples = list(report.get("refreshSamples")
+                          or [one for one in report["samples"] if one.get("refresh")])
+    if refreshSamples:
+        print("---- 样例（旧 -> 新，最多 20 条）----")
+        for one in refreshSamples:
+            print("  %-34s %s -> %s"
+                  % (str(one.get("placeName") or "")[:34],
+                     str(one.get("oldNameZh") or "-")[:26],
+                     str(one.get("nameZh") or "-")[:36]))
+    if not apply:
+        print("")
+        print("[dry-run] 未写库。确认无误后加 --apply 实跑。")
+    else:
+        print("")
+        print("已刷新。地点列表 / 照片流会显示新的三级中文名（快照已失效）。")
+    return 0
+
+
+# ============================================================
+# 三之三、--upgrade-dataset-names（人工选过的**旧两级**行政区名 -> 三级规范名）
+# ============================================================
+def _oldTwoLevelIndex() -> tuple:
+    """`(旧两级名 -> 三级规范名列表, 当前词表里的全部规范名集合)`。
+
+    ⚠️ 为什么用「旧名 -> 新名」而不是反查：词表里每个区县只有一个三级名，
+       而旧两级名可能对应多个区县（两个「桥西区」）—— 那种情况**不猜**，
+       进 `ambiguous` 只报告。这正是当初 `ambiguous` 标记存在的理由。
+    ⚠️ 第二个返回值是为了让**重复执行**可辨认：改完之后旧名就查不到了，
+       但那不代表它是"自由命名"—— 它已经**就是**规范名。
+    """
+    from processor.place import placeNameZh as placeNameZh
+
+    joiner = placeNameZh.basicSettings.PLACE_ZH_JOINER
+    index, labels = {}, set()
+    for one in placeNameZh.datasetItems(keyword="", limit=0)["items"]:
+        labels.add(one["label"])
+        if one.get("level") != "district":
+            continue
+        # ⚠️ 只用「省 + 区县」两段拼旧名：直辖市（无市名）拼出来与新名相同，
+        #    下面会因为 `new == old` 自动跳过。
+        old = one["province"] + joiner + one["district"]
+        index.setdefault(old, []).append(one["label"])
+    return index, labels
+
+
+def doUpgradeDatasetNames(apply: bool, dbFile: str) -> int:
+    """把 `nameSource='manual'` 行里**旧两级行政区名**改成三级规范名。
+
+    为什么需要它
+    ------------
+      R13 的词表当年只有「省 · 区县」两级，用户手选出来的 `nameZh` 就是两级
+      （如「河南省 · 洛宁县」）。数据文件补了市级名之后，这些字符串**已不在
+      新词表里** ⇒ `isDatasetName()` 认不出、又与新算出来的三级名归并不上。
+      它们是用户的选择（不是打字），升级成同一个区县的三级规范名
+      **没有改变语义**，只是把「同一个地方」的写法统一。
+
+    ⚠️ 只改 `pb_place.nameZh`，**不动** `placeName` / `placeCode` /
+       `placeNameOverride`：后者是聚合键（改了就会换 placeCode、旧行被归零），
+       而显示名是 `nameZh`，改它就能让列表/详情/归并一起跟上。
+    ⚠️ `nameSource` 仍是 `manual`（这仍是人工选择，只是换了规范写法）。
+    ⚠️ 旧名映射不到、或映射到**多个**区县（同名区县）时**一律不动**，只报出来。
+    """
+    from database import queryCommon as query
+    from processor.place import placeNameZh as placeNameZh
+
+    if dbFile:
+        sqliteCommon.dbHandle(dbFile)          # DR-10：必须显式才切库
+    if not placeNameZh.ready():
+        print("[拒绝执行] 行政区词表不可用（shapely / 数据文件缺失）：")
+        print("           这时无法判断「新规范名是什么」，宁可不改。")
+        return 1
+
+    index, newLabels = _oldTwoLevelIndex()
+    rows = query.selectList(
+        "SELECT g.placeCode AS placeCode, g.placeName AS placeName,"
+        " g.nameZh AS nameZh, g.photoCount AS photoCount"
+        " FROM pb_place g"
+        " WHERE g.delFlag = %s AND g.nameSource = %s"
+        "   AND g.nameZh IS NOT NULL AND g.nameZh <> ''"
+        " ORDER BY g.recID ASC",
+        (comGD.DEL_FLAG_NO, placeNameZh.NAME_SOURCE_MANUAL))
+    allZh = {}
+    for one in query.selectList(
+            "SELECT g.nameZh AS nameZh, COUNT(*) AS rowNum FROM pb_place g"
+            " WHERE g.delFlag = %s AND g.nameZh IS NOT NULL AND g.nameZh <> ''"
+            " GROUP BY g.nameZh", (comGD.DEL_FLAG_NO,)):
+        allZh[str(one["nameZh"])] = int(one["rowNum"] or 0)
+
+    plan, freeNames, ambiguous, same = [], [], [], 0
+    for one in rows:
+        old = str(one.get("nameZh") or "").strip()
+        if old in newLabels:
+            same += 1                             # 已经是规范名（含重复执行）
+            continue
+        hit = index.get(old) or []
+        if not hit:
+            freeNames.append(old)                 # 用户自己起的名字 -> 永远不碰
+            continue
+        if len(hit) > 1:
+            ambiguous.append((old, hit))
+            continue
+        if hit[0] == old:
+            same += 1
+            continue
+        plan.append({"placeCode": str(one.get("placeCode") or ""),
+                     "placeName": str(one.get("placeName") or ""),
+                     "photoCount": int(one.get("photoCount") or 0),
+                     "oldNameZh": old, "nameZh": hit[0],
+                     "mergeWithRows": max(0, allZh.get(hit[0], 0))})
+
+    print("模式            : %s" % ("**实跑（写库）**" if apply else "dry-run（未写库）"))
+    print("manual 行（有名字）: %d" % len(rows))
+    print("  将改 / 已改     : %d" % len(plan))
+    print("  本来就是三级名  : %d" % same)
+    print("  自由命名（不碰）: %d %s" % (len(freeNames), freeNames[:6]))
+    print("  同名区县（不猜）: %d %s" % (len(ambiguous), [x[0] for x in ambiguous]))
+    print("")
+    if plan:
+        print("---- 改写计划（只改 nameZh；placeName / placeCode / override 不动）----")
+        for one in plan:
+            tail = ("（将与已有的 %d 行归并成一项）" % one["mergeWithRows"]
+                    if one["mergeWithRows"] else "")
+            print("  %-28s %-22s -> %-34s %4d 张 %s"
+                  % (one["placeName"][:28], one["oldNameZh"], one["nameZh"],
+                     one["photoCount"], tail))
+    if not apply:
+        print("")
+        print("[dry-run] 未写库。确认无误后加 --apply 实跑。")
+        return 0
+
+    now = None
+    written = 0
+    for one in plan:
+        if now is None:
+            from common import miscCommon as misc
+            now = misc.getTime()
+        rtn = sqliteCommon.updateTableGeneral(
+            "pb_place", "placeCode = %s", (one["placeCode"],),
+            {"nameZh": one["nameZh"], "modifyYMDHMS": now})
+        if rtn and rtn > 0:
+            written += 1
+        else:
+            print("  !! 写失败 placeCode=%s" % one["placeCode"])
+    print("")
+    print("已改写 %d / %d 行。placeCode、photoCount、pb_photo 一行都没动。" % (written, len(plan)))
+    if written:
+        # 显示名走 placeName -> nameZh 快照，必须让它失效（同 rebuildNameZh）
+        placeStore.nameZhMap(refresh=True)
+        print("placeStore 的 nameZh 快照已失效。")
+    return 0
+
+
+# ============================================================
 # 四、--photo（单张排障）
 # ============================================================
 def doPhoto(photoCode: str, dbFile: str) -> int:
@@ -546,8 +740,16 @@ def main(argv=None) -> int:
                        help="只跑 rebuildPlaces（等价 POST /api/places/rebuild）；"
                             "反序时会明确拒绝")
     group.add_argument("--photo", default="", help="单张照片的地点解析过程（排障）")
+    group.add_argument("--refresh-name-zh", action="store_true", dest="refreshNameZh",
+                       help="按当前数据文件重算 nameSource='geo' 的中文名"
+                            "（数据文件升级后用；manual 行一律不碰；缺省 dry-run）")
+    group.add_argument("--upgrade-dataset-names", action="store_true",
+                       dest="upgradeDatasetNames",
+                       help="把 manual 行里的**旧两级**行政区名改成三级规范名"
+                            "（只改 nameZh；键/编码不动；缺省 dry-run）")
     parser.add_argument("--apply", action="store_true",
-                        help="--scan-dir 实跑写库（缺省 dry-run，只报不改）")
+                        help="--scan-dir / --refresh-name-zh 实跑写库"
+                             "（缺省 dry-run，只报不改）")
     parser.add_argument("--refresh", action="store_true",
                         help="--scan-dir 覆盖**漂移行**（库里存量 ≠ 现在解出来的值）。"
                              "目录改名后必须加它，否则旧名字永远改不掉；"
@@ -585,6 +787,10 @@ def main(argv=None) -> int:
         return doRebuild(False, True, args.skipNameZh, args.force, args.db)
     if args.photo:
         return doPhoto(args.photo, args.db)
+    if args.refreshNameZh:
+        return doRefreshNameZh(args.apply, args.db)
+    if args.upgradeDatasetNames:
+        return doUpgradeDatasetNames(args.apply, args.db)
     parser.print_help()
     return 2
 

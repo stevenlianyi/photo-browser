@@ -31,13 +31,23 @@
 #       <市 adcode>_full.json       -> 区县   <-- 本脚本要的层级
 #     共约 375 次请求，只在 --apply 时跑一次。
 #
-# 只取 `level == 'district'`（区县级）。为什么不要市级
-# ----------------------------------------------
-#   DR-29 定死「精度 = 区县级」。市级多边形在直辖市/省辖市会造成
+# 多边形只取 `level == 'district'`（区县级），但**名称要带上市级**
+# ----------------------------------------------------------------
+#   DR-29 定死「判定精度 = 区县级」。市级多边形在直辖市/省辖市会造成
 #   「同市不同区」显示成同一个名字，而家庭照片里「住的地方」恰恰是区。
 #   省/市级多边形**仍然保留**（体积很小、约 0.6MB）——它们是
 #   「点落在境内但没落进任何区县」时的兜底，让 placeNameZh 能报出
 #   `insideProvince` 这个明确 reason，而不是笼统的「没命中」。
+#
+#   ⚠️ 但**显示名**必须带市级：只有「河南省 · 涧西区」时，同省同名区县
+#      （实测 8 组，如两个「桥西区」）分不开，用户也看不出这是哪个市。
+#      所以每个区县项额外记 `ca`（市 adcode）/ `cn`（市名），省项记
+#      `cities` 名称表 —— 多边形仍然是区县级，**只是多了两级文字**。
+#      直辖市 / 港澳 / 省直辖县级市没有独立地级市，`cn` 留空，
+#      placeNameZh 拼名时自动跳过（「北京市 · 朝阳区」）。
+#
+#   `--base <已有数据.gz>`：复用已有的省/区县多边形，**只抓 34 个省级文件**
+#   补齐市级名称。改显示名不必重新下载 ~375 个边界文件，几秒钟就能跑完。
 #
 # 坐标精度：5 位小数（≈ 1.1m）
 # --------------------------------
@@ -52,6 +62,7 @@
 #   python code\src\tools\fetch_zh_geo.py --dry-run
 #   python code\src\tools\fetch_zh_geo.py --apply
 #   python code\src\tools\fetch_zh_geo.py --dry-run --limit-province 2
+#   python code\src\tools\fetch_zh_geo.py --apply --base <已有数据.gz>  （只补市级名）
 #
 # 硬约束：只写 `--out` 指向的那一个数据文件；**绝不碰 photo 目录**。
 
@@ -72,7 +83,7 @@ if _SRC_DIR not in sys.path:
 
 from common import miscCommon as misc                              # noqa: E402
 
-_VERSION = "20261007"
+_VERSION = "20261128"
 
 _LOG = misc.setLogNew("fetchZhGeo", "fetchzhgeo.log")
 
@@ -152,6 +163,14 @@ def _adcodeOf(feature: dict) -> int:
         return 0
 
 
+def _nameOf(feature: dict) -> str:
+    return str((feature.get("properties") or {}).get("name") or "")
+
+
+def _levelOf(feature: dict) -> str:
+    return str((feature.get("properties") or {}).get("level") or "")
+
+
 def build(districtOnly: bool = True, limitProvince: int = 0) -> dict:
     """递归抓取并组装数据包（**不写任何文件**）。"""
     startTime = time.time()
@@ -167,7 +186,7 @@ def build(districtOnly: bool = True, limitProvince: int = 0) -> dict:
         entry = {"adcode": pAd, "name": pName,
                  "polys": _roundCoords((province.get("geometry") or {})
                                        .get("coordinates") or []),
-                 "districts": []}
+                 "cities": [], "districts": []}
         # 一级子级：省 -> 市（直辖市/特别行政区 -> 区县）
         provinceChildren = []
         try:
@@ -176,7 +195,7 @@ def build(districtOnly: bool = True, limitProvince: int = 0) -> dict:
             _LOG.warning("fetch_zh_geo: 省 %s(%d) 子级拉取失败：%s" % (pName, pAd, e))
         for child in provinceChildren:
             cAd = _adcodeOf(child)
-            cLevel = str((child.get("properties") or {}).get("level") or "")
+            cLevel = _levelOf(child)
             if cAd == 0:
                 # 港澳的「九龙/港岛/澳门」等伪 adcode：它们不是可下钻的层
                 skipped.append("%s/%s" % (pName, cLevel or "?"))
@@ -187,16 +206,21 @@ def build(districtOnly: bool = True, limitProvince: int = 0) -> dict:
                 continue
             if cLevel != "city":
                 continue
+            cName = _nameOf(child)
+            entry["cities"].append({"adcode": cAd, "name": cName})
             try:
                 cityChildren = _featureOf(fetchGeoJson(cAd))
             except RuntimeError as e:
-                _LOG.warning("fetch_zh_geo: 市 %s(%d) 子级拉取失败：%s"
-                             % ((child.get("properties") or {}).get("name"), cAd, e))
+                # ⚠️ 404 是**正常**的：省直辖县级市（济源 419001、仙桃 429004…）
+                #    与不设区的地级市（东莞 441900、中山 442000…）在 DataV 里
+                #    本身就是末级，没有下级文件。这类地方没有区县多边形，
+                #    placeNameZh 只能给到省级 —— 与改造前一致，不是本次退化。
+                _LOG.warning("fetch_zh_geo: 市 %s(%d) 子级拉取失败：%s" % (cName, cAd, e))
                 continue
             for one in cityChildren:
-                if str((one.get("properties") or {}).get("level") or "") != "district":
+                if _levelOf(one) != "district":
                     continue
-                entry["districts"].append(_oneDistrict(pAd, pName, one))
+                entry["districts"].append(_oneDistrict(pAd, pName, one, cAd, cName))
         if not entry["districts"]:
             # ⚠️ **必须报出来，不能静默**：实测 710000（台湾省）的 _full.json
             #   拉得到、但不含任何 district 要素，于是「台湾省的点永远查不到区县」。
@@ -208,31 +232,146 @@ def build(districtOnly: bool = True, limitProvince: int = 0) -> dict:
         provinces.append(entry)
         print("   %-4d %-12s 区县 %4d 个" % (pAd, pName, len(entry["districts"])))
 
-    payload = {
-        "source": "DataV.GeoAtlas areas_v3 (geo.datav.aliyun.com)",
-        "url": DATA_URL_BASE,
-        "fetchedAt": misc.getTime(),
-        "generator": "fetch_zh_geo.py _VERSION=%s" % _VERSION,
-        "level": "district",
-        "coordDigits": COORD_DIGITS,
-        "provinces": provinces,
-    }
+    payload = _payloadOf(provinces, "fetch_zh_geo.py _VERSION=%s" % _VERSION)
     return {"payload": payload, "elapsed": round(time.time() - startTime, 1),
             "provinceNum": len(provinces),
             "skipped": skipped, "emptyProvinces": empty,
             "districtNum": sum(len(p["districts"]) for p in provinces)}
 
 
-def _oneDistrict(pAdcode: int, pName: str, feature: dict) -> dict:
-    """一个区县要素 -> 数据文件里的一项（只留判定必需的字段）。"""
+def _payloadOf(provinces: list, generator: str) -> dict:
+    """数据包外壳（两种构建路径共用，避免元字段两处各写一份）。"""
+    return {
+        "source": "DataV.GeoAtlas areas_v3 (geo.datav.aliyun.com)",
+        "url": DATA_URL_BASE,
+        "fetchedAt": misc.getTime(),
+        "generator": generator,
+        "level": "district",
+        # ⚠️ 判定精度仍是 district；`withCity` 说明**名称**带市级（cn/ca）。
+        #    placeNameZh 据此判断「这份数据能不能拼出省 · 市 · 区县」，
+        #    老文件（没有这个字段）照样能读，只是退化成两级。
+        "withCity": True,
+        "coordDigits": COORD_DIGITS,
+        "provinces": provinces,
+    }
+
+
+def _oneDistrict(pAdcode: int, pName: str, feature: dict,
+                 cAdcode: int = 0, cName: str = "") -> dict:
+    """一个区县要素 -> 数据文件里的一项。
+
+    `cAdcode` / `cName` 是**所属地级市**的 adcode 与中文名：只用于拼显示名
+    （「河南省 · 洛阳市 · 涧西区」），**不改变判定精度**。直辖市 / 港澳 /
+    省直辖县级市没有独立地级市，留空，拼名时自动跳过。
+    """
     props = feature.get("properties") or {}
     return {
         "adcode": int(props.get("adcode") or 0),
         "name": str(props.get("name") or ""),
         "pa": int(pAdcode),
         "pn": str(pName),
+        "ca": int(cAdcode) if cName else None,
+        "cn": str(cName),
         "g": _roundCoords((feature.get("geometry") or {}).get("coordinates") or []),
     }
+
+
+def _readPayload(filePath: str) -> dict:
+    """读已有数据文件（gzip 按扩展名判，不靠魔数）。"""
+    if filePath.lower().endswith(".gz"):
+        with gzip.open(filePath, "rt", encoding="utf-8") as handle:
+            return json.load(handle)
+    with open(filePath, "r", encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def _fetchCityMap(provinceAdcodes: list, limitProvince: int = 0) -> dict:
+    """省级 adcode -> {市 adcode: 市名}。**只抓 34 个省级文件**。
+
+    为什么市名要单独抓一遍：区县的 adcode 前 4 位就是所属地级市的编码，
+    但「编码 -> 城市中文名」这张表只在省级文件里。多边形一个都不用重下。
+    """
+    result, count = {}, 0
+    for pAd in provinceAdcodes:
+        if limitProvince and count >= limitProvince:
+            break
+        cities = {}
+        try:
+            children = _featureOf(fetchGeoJson(pAd))
+        except RuntimeError as e:
+            _LOG.warning("fetch_zh_geo: 省 %d 市级名称拉取失败：%s" % (pAd, e))
+            children = []
+        for child in children:
+            cAd = _adcodeOf(child)
+            if not cAd or _levelOf(child) != "city":
+                continue
+            cities[cAd] = _nameOf(child)
+        result[int(pAd)] = cities
+        count += 1
+        print("   %-4d 地级市 %3d 个" % (pAd, len(cities)))
+    return result
+
+
+def buildFromBase(baseFile: str, limitProvince: int = 0) -> dict:
+    """复用已有数据文件的省/区县多边形，**只补市级名称**（约 34 次请求）。
+
+    ⚠️ 为什么要有这条路：显示名要带市级，但区县边界（5.7MB、375 次请求）
+       一点都没变。全量重抓既慢又把「本来没错的多边形」重下了一遍。
+    """
+    startTime = time.time()
+    existing = _readPayload(baseFile)
+    provinceList = existing.get("provinces") or []
+    if not provinceList:
+        raise RuntimeError("--base 文件里没有 provinces: %s" % baseFile)
+    cityMap = _fetchCityMap([int(one.get("adcode") or 0) for one in provinceList],
+                            limitProvince=limitProvince)
+    provinces, empty = [], []
+    for province in provinceList:
+        pAd = int(province.get("adcode") or 0)
+        pName = str(province.get("name") or "")
+        cities = cityMap.get(pAd) or {}
+        if not cities and (province.get("districts") or []) and \
+                pName not in ("北京市", "天津市", "上海市", "重庆市",
+                              "香港特别行政区", "澳门特别行政区"):
+            # 抓取失败 / --limit-province 截断都会走到这里：**必须报出来**，
+            # 否则产出的文件只是「悄悄少了一级市名」，看不出是漏抓。
+            _LOG.warning("fetch_zh_geo: 省 %s(%d) 没有市级名称，其区县只能拼两级名",
+                         pName, pAd)
+            print("   ⚠️ %s 没拿到市级名称（区县只能拼两级名）" % pName)
+        entry = {"adcode": pAd, "name": pName,
+                 "polys": province.get("polys") or [],
+                 "cities": [{"adcode": cAd, "name": cName}
+                            for cAd, cName in sorted(cities.items())],
+                 "districts": []}
+        for one in province.get("districts") or []:
+            dAd = int(one.get("adcode") or 0)
+            # 区县 adcode 前 4 位 = 地级市编码；直辖市是 110100/120100… 这类
+            # **不存在于 cities 表**的编码，于是 cName 查不到 -> cn 留空。
+            cAd = (dAd // 100) * 100
+            cName = cities.get(cAd, "")
+            entry["districts"].append({
+                "adcode": dAd, "name": str(one.get("name") or ""),
+                "pa": int(one.get("pa") or pAd),
+                "pn": str(one.get("pn") or pName),
+                "ca": int(cAd) if cName else None,
+                "cn": str(cName),
+                "g": one.get("g") or [],
+            })
+        if not entry["districts"]:
+            empty.append(pName)
+        provinces.append(entry)
+        print("   %-4d %-12s 地级市 %3d / 区县 %4d 个（其中带市名 %4d）"
+              % (pAd, pName, len(entry["cities"]), len(entry["districts"]),
+                 sum(1 for one in entry["districts"] if one["cn"])))
+
+    payload = _payloadOf(provinces,
+                         "fetch_zh_geo.py _VERSION=%s; base=%s"
+                         % (_VERSION, os.path.basename(baseFile)))
+    return {"payload": payload, "elapsed": round(time.time() - startTime, 1),
+            "provinceNum": len(provinces),
+            "skipped": [], "emptyProvinces": empty,
+            "districtNum": sum(len(p["districts"]) for p in provinces)}
+
 
 
 def writeOut(payload: dict, outFile: str) -> dict:
@@ -273,30 +412,46 @@ def main(argv=None) -> int:
     parser.add_argument("--out", default=DEFAULT_OUT, help="输出文件（默认 %s）" % DEFAULT_OUT)
     parser.add_argument("--dry-run", action="store_true", help="只报不改（默认行为）")
     parser.add_argument("--apply", action="store_true", help="确认实跑（真正写文件）")
+    parser.add_argument("--base", default="",
+                        help="已有数据文件：复用其省/区县多边形，只补市级名称"
+                             "（约 34 次请求，推荐）")
     parser.add_argument("--limit-province", type=int, default=0,
                         help="只抓前 N 个省（调试用；0 = 全部）")
     args = parser.parse_args(argv)
     dryRun = bool(args.dry_run) or not bool(args.apply)
+    baseFile = str(args.base or "").strip()
 
     print("fetch_zh_geo _VERSION: %s" % _VERSION)
     print("数据源             : %s" % DATA_URL_BASE)
     print("精度               : level=district（第 %d 层），坐标 %d 位小数"
           % (MAX_LEVEL, COORD_DIGITS))
+    if baseFile and not os.path.isfile(baseFile):
+        parser.error("--base 指向的文件不存在: %s" % baseFile)
     print("")
-    print("---- 抓取中（约 375 次请求，只在 --apply 时跑一次）----")
-    report = build(limitProvince=max(0, int(args.limit_province)))
+    if baseFile:
+        print("---- 复用 %s 的多边形，只补市级名称（约 34 次请求）----"
+              % os.path.basename(baseFile))
+        report = buildFromBase(baseFile, limitProvince=max(0, int(args.limit_province)))
+    else:
+        print("---- 抓取中（约 375 次请求，只在 --apply 时跑一次）----")
+        report = build(limitProvince=max(0, int(args.limit_province)))
     payload = report["payload"]
     # ⚠️ dry-run **不写任何文件**（与 fix_placeholder_geo 同一纪律）：
     #   「改生产数据/落库文件必须显式 --apply」。体积照报，因为那是
     #   决定要不要入库的唯一依据，而 gzip 后的大小只能真压一遍才知道。
     size = measure(payload) if dryRun else writeOut(payload, args.out)
 
+    cityNum = sum(len(p.get("cities") or []) for p in payload["provinces"])
+    withCity = sum(1 for p in payload["provinces"]
+                   for one in p.get("districts") or [] if one.get("cn"))
     print("\n---- 结果 ----")
     print("  省级 : %d 个%s" % (report["provinceNum"],
                               "（符合预期 %d）" % EXPECT_PROVINCE_NUM
                               if report["provinceNum"] == EXPECT_PROVINCE_NUM
                               else "（**预期 %d**）" % EXPECT_PROVINCE_NUM))
-    print("  区县 : %d 个" % report["districtNum"])
+    print("  地级市 : %d 个" % cityNum)
+    print("  区县 : %d 个（其中 %d 个带市级名称；直辖市/港澳/省直辖县级市无市名）"
+          % (report["districtNum"], withCity))
     if report["skipped"]:
         print("  跳过 : %d 个伪 adcode（港澳下级，%s）"
               % (len(report["skipped"]), ", ".join(report["skipped"])))

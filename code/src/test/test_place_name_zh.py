@@ -262,16 +262,23 @@ def test_provinceTableCoversRealGeoNamesSpellings():
 
 
 def test_zhNameOfRealCoordinates():
-    """真实坐标 -> 正确的中文名（每个断言都写明**为什么是它**）。"""
+    """真实坐标 -> 正确的中文名（每个断言都写明**为什么是它**）。
+
+    ⚠️ 2026-11-28 起显示名是**三段**：「省 · 市 · 区县」。市名来自数据文件的
+       `cn` 字段（`tools/fetch_zh_geo.py --base` 补齐），判定精度仍是区县级。
+       直辖市（北京/天津/上海/重庆）与港澳没有地级市，仍是两段 ——
+       这不是遗漏，拼名时空段会自动跳过。
+    """
     from processor.place import placeNameZh as placeNameZh
 
     _resetZhModule()
     if not placeNameZh.ready():
         pytest.skip("中文名数据源不可用（shapely 或数据文件缺失）")
 
-    # 望京（朝阳区内）—— 来自正式库的实测坐标
+    # 望京（朝阳区内）—— 来自正式库的实测坐标；北京是直辖市 -> 两段
     got = placeNameZh.zhNameOf("PL_T1", "CN, Beijing, Wangjing", 39.99710, 116.47683)
     assert got["nameZh"] == "北京市 · 朝阳区", got
+    assert got["city"] is None, got
     assert got["reason"] == placeNameZh.REASON_OK
     assert got["source"] == placeNameZh.ZH_SOURCE_ADMIN
 
@@ -279,10 +286,17 @@ def test_zhNameOfRealCoordinates():
     got = placeNameZh.zhNameOf("PL_T2", "CN, Beijing, Longtan", 39.89139, 116.41019)
     assert got["nameZh"] == "北京市 · 东城区", got
 
-    # 新疆阿勒泰地区一带（正式库实测坐标落在和静县）
+    # 新疆阿勒泰地区一带（正式库实测坐标落在和静县，属巴音郭楞蒙古自治州）
     got = placeNameZh.zhNameOf("PL_T3", "CN, Xinjiang Uygur Zizhiqu, Araltobe",
                                42.90810, 84.36478)
-    assert got["nameZh"] == "新疆维吾尔自治区 · 和静县", got
+    assert got["nameZh"] == "新疆维吾尔自治区 · 巴音郭楞蒙古自治州 · 和静县", got
+    assert got["city"] == "巴音郭楞蒙古自治州", got
+
+    # 洛阳涧西区 —— **用户报的那条**：必须带「洛阳市」，不能只是「河南省 · 涧西区」
+    got = placeNameZh.zhNameOf("PL_T4", "CN, Henan, Luoyang", 34.6587, 112.3955)
+    assert got["nameZh"] == "河南省 · 洛阳市 · 涧西区", got
+    assert got["province"] == "河南省" and got["city"] == "洛阳市" \
+        and got["district"] == "涧西区", got
 
 
 def test_zhNameOfNoCoordinateGivesNoneWithReason():
@@ -356,14 +370,17 @@ def test_overlapIsItsOwnReasonAndStillCounted():
     #    根本走不到「多命中」这条分支 —— 用例会**假通过**，
     #    而真正需要守的那条代码路径一次都没被执行。
     mid = box(5, 5, 15, 15)          # 与 big 相交、面积更小
-    items = [("测试省", "甲区", big), ("测试省", "乙区", mid)]
+    #: ⚠️ 索引项是**四元组**（省, 市, 区县, 几何），几何在下标 3。
+    #:    合成索引必须与 `_buildIndex` 同形，否则这里测的是另一套数据结构。
+    items = [("测试省", "", "甲区", big), ("测试省", "", "乙区", mid)]
     saved = placeNameZh._INDEX
     try:
         from shapely.geometry import Point
         placeNameZh._INDEX = {
             "districts": items,
-            "provinces": [("测试省", None, big)],
-            "tree": STRtree([one[2] for one in items]),
+            "provinces": [("测试省", "", "", big)],
+            "cityNames": [], "cityNamed": 0,
+            "tree": STRtree([one[3] for one in items]),
             "pTree": STRtree([big]),
             "pointOf": Point,
         }
@@ -937,28 +954,46 @@ def test_datasetVocabLooksLikeNameZh(zh_env):
     joiner = placeNameZh.basicSettings.PLACE_ZH_JOINER
     districts = [one for one in book["items"] if one["level"] == "district"]
     assert districts and all(joiner in one["label"] for one in districts)
+    # 有市名的区县一定是三段（省 · 市 · 区县），且 `city` 字段与名字对得上
+    withCity = [one for one in districts if one.get("city")]
+    assert len(withCity) >= 2700, len(withCity)
+    assert all(one["label"].count(joiner) == 2 for one in withCity)
 
     # ⭐⭐ 最硬的一条：`zhNameOf()` 算出来的名字必须被词表认成**规范名且写法逐字相同**
     got = placeNameZh.zhNameOf("PL_X", "CN, Beijing, Datun", 39.9842, 116.4007)
     assert got["nameZh"] == "北京市 · 朝阳区", got
     assert placeNameZh.canonicalDatasetName(got["nameZh"]) == got["nameZh"], (
         "词表与 zhNameOf 的写法不一致 —— 手选的地名会与 GPS 算出来的归并不到一起")
+    # 非直辖市同样要逐字一致（市名必须出现在两边 —— 少一段就归并不上）
+    got = placeNameZh.zhNameOf("PL_Y", "CN, Henan, Luoyang", 34.6587, 112.3955)
+    assert got["nameZh"] == "河南省 · 洛阳市 · 涧西区", got
+    assert placeNameZh.canonicalDatasetName(got["nameZh"]) == got["nameZh"], (
+        "带市名的写法没进词表 —— 手选与 GPS 算出来的会归并不到一起")
 
 
 def test_datasetVocabAmbigousAndFilter(zh_env):
-    """同一省内同名区县要**如实标出来**；过滤只影响条数、不影响 total。"""
+    """同名区县靠**市名**分开（`ambiguous` 归零）；过滤只影响条数、不影响 total。"""
     from processor.place import placeNameZh as placeNameZh
 
     _resetZhModule()
     book = placeNameZh.datasetItems(keyword="", limit=0)
     amb = [one for one in book["items"] if one["ambiguous"]]
-    # 实测 8 组：数据源只有「省 + 区县」两级，地级市分不开（GPS 侧同样分不清）
-    assert len(amb) == 8, [one["label"] for one in amb]
-    assert "辽宁省 · 铁西区" in [one["label"] for one in amb]
+    # 数据文件带市级名（cn）之后，『省 · 市 · 区县』不再重复 —— 原来分不开的
+    # 8 组同名区县（两个「桥西区」、三个「铁西区」…）现在各自独立成项。
+    assert amb == [], [one["label"] for one in amb]
+    labels = [one["label"] for one in book["items"]]
+    assert "河北省 · 石家庄市 · 桥西区" in labels
+    assert "河北省 · 张家口市 · 桥西区" in labels
+    assert "辽宁省 · 沈阳市 · 铁西区" in labels
+    assert "辽宁省 · 鞍山市 · 铁西区" in labels
 
     hit = placeNameZh.datasetItems(keyword="朝阳", limit=50)
-    assert "北京市 · 朝阳区" in [one["label"] for one in hit["items"]]
-    assert hit["total"] <= 5, hit["total"]
+    hitLabels = [one["label"] for one in hit["items"]]
+    assert "北京市 · 朝阳区" in hitLabels
+    # 「朝阳市」本身也含「朝阳」，它的区县一并命中 —— 这是**正确**的：
+    # 旧数据只有『省 · 区县』时这些项根本搜不到市名。
+    assert "辽宁省 · 朝阳市 · 双塔区" in hitLabels
+    assert hit["total"] == 9, hitLabels
     assert placeNameZh.datasetItems(keyword="外婆家")["total"] == 0, "词表里不该有用户自造的名字"
 
     full = placeNameZh.datasetItems(keyword="广东省", limit=0)
@@ -980,3 +1015,63 @@ def test_canonicalDatasetNameNormalizesOnlyWhitespace(zh_env):
     for text in ("外婆家", "北京市 朝阳区", "北京朝阳区", "北京市 · 朝阳", "", None):
         assert placeNameZh.canonicalDatasetName(text) is None, text
         assert placeNameZh.isDatasetName(text) is False, text
+
+
+# ============================================================
+# 九、显式刷新 geo 名（refreshGeo）—— 数据文件升级后的老行迁移
+# ============================================================
+# 为什么单独立一节
+# ----------------
+#   `rebuildNameZh()` 的默认口径是「只填空、绝不覆盖」。而数据文件从
+#   「省 + 区县」升级到「省 + 市 + 区县」之后，**老行不会自己变** ——
+#   用户会看到新地点有市名、老地点没有。`refreshGeo=True` 就是那条显式通道：
+#   只动 `nameSource='geo'`（派生值），`manual` 一行不碰。
+
+def test_refreshGeoUpgradesOldNamesAndIsIdempotent(zh_env):
+    """老 geo 名（两级）被重算成三级；dry-run 不写；再跑一遍 0 改动。"""
+    from processor.place import placeNameZh as placeNameZh
+
+    _resetZhModule()
+    _setNameZh("北京", "北京市")                  # 模拟升级前算出来的旧值
+    _setSource("北京", placeNameZh.NAME_SOURCE_GEO)
+
+    dry = placeNameZh.rebuildNameZh(dryRun=True, refreshGeo=True)
+    assert dry["refreshed"] >= 1, dry
+    assert _nameZhOf("北京") == "北京市", "dry-run 不该写库"
+
+    placeNameZh.rebuildNameZh(dryRun=False, refreshGeo=True)
+    assert _nameZhOf("北京") == "北京市 · 朝阳区"
+    assert _sourceOf("北京") == placeNameZh.NAME_SOURCE_GEO, "刷新不该改 nameSource"
+
+    # 幂等：值已经对了 -> 一行都不改（不是每跑一次都重写）
+    again = placeNameZh.rebuildNameZh(dryRun=False, refreshGeo=True)
+    assert again["refreshed"] == 0, again
+
+
+def test_refreshGeoNeverTouchesManualRows(zh_env):
+    """`manual` 行**一个都不碰** —— 即便它的名字"看起来像旧的两级名"。"""
+    from processor.place import placeNameZh as placeNameZh
+
+    _resetZhModule()
+    _setNameZh("北京", "北京市")
+    _setSource("北京", placeNameZh.NAME_SOURCE_MANUAL)
+
+    report = placeNameZh.rebuildNameZh(dryRun=False, refreshGeo=True)
+    assert report["manualRows"] >= 1, report
+    assert _nameZhOf("北京") == "北京市", "人工名被刷新流程覆盖了"
+    assert _sourceOf("北京") == placeNameZh.NAME_SOURCE_MANUAL
+
+
+def test_oldTwoLevelIndexOnlyMapsUniqueNames():
+    """`--upgrade-dataset-names` 的映射表：唯一才认，同名区县必须多值（不猜）。"""
+    from tools import place_cli
+
+    index, labels = place_cli._oldTwoLevelIndex()
+    # 唯一 -> 一个三级名
+    assert index["河南省 · 涧西区"] == ["河南省 · 洛阳市 · 涧西区"], index["河南省 · 涧西区"]
+    # 同名区县 -> 多个候选（调用方据此**不猜**、只报告）
+    assert len(index["河北省 · 桥西区"]) == 2, index["河北省 · 桥西区"]
+    assert len(index["辽宁省 · 铁西区"]) == 2, index["辽宁省 · 铁西区"]
+    # 直辖市没有市名，旧名与新名逐字相同（会被判成"本来就是规范名"）
+    assert index["北京市 · 朝阳区"] == ["北京市 · 朝阳区"]
+    assert "河南省 · 洛阳市 · 涧西区" in labels

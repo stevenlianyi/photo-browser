@@ -7,7 +7,7 @@
 # 两份东西共用同一份数据源（⚠️ 拼串规则也必须同一条，否则归并会静默失效）
 # ------------------------------------------------------------------------
 #   ① `zhNameOf()`      —— 「**坐标** -> 中文名」（point-in-polygon，派生值）
-#   ② `datasetItems()`  —— 「**词表**」（省 · 区县，供界面上手选，R13 · DR-54）
+#   ② `datasetItems()`  —— 「**词表**」（省 · 市 · 区县，供界面上手选，R13 · DR-54）
 #   ② 是 R12 之后才需要的：用户手选地名时手里没有坐标，只有一句话。
 #
 # 要解决什么
@@ -91,7 +91,7 @@ from database import queryCommon as query                         # noqa: E402
 from database.auto_generated import sqliteCommon as sqliteCommon  # noqa: E402
 from processor.scanner import meta as meta                        # noqa: E402
 
-_VERSION = "20261012"
+_VERSION = "20261128"
 
 _LOG = misc.setLogNew("placeNameZh", "placenamezh.log")
 
@@ -395,8 +395,22 @@ def _asMultiPolygon(coords):
     return [[ring] for ring in coords]
 
 
+#: 索引项的形状：`(省级名, 市级名, 区县名, 几何)`。
+#:
+#: ⚠️ 省级与区县**同形**（省级的市/区县名是空串），几何恒在下标 3：
+#:    STRtree 与 `_coveredHit` 只需要知道「最后一个元素是几何」，
+#:    两种项混在同一套函数里才不会各写一份。
+#: ⚠️ 市级名可能为空 —— 直辖市（北京/天津/上海/重庆）、港澳、以及
+#:    省直辖县级市（济源/仙桃/潜江/天门…没有区县下级）都不属于任何地级市。
+#:    拼名时**空段自动跳过**，于是这些地方仍然是「北京市 · 朝阳区」。
+_IDX_PROVINCE: int = 0
+_IDX_CITY: int = 1
+_IDX_DISTRICT: int = 2
+_IDX_GEOM: int = 3
+
+
 def _buildIndex(payload) -> dict:
-    """payload -> {districts:[(省, 区县, geom)], provinces:[(省, geom)], tree, pTree}。
+    """payload -> {districts:[(省, 市, 区县, geom)], provinces:[(省, "", "", geom)], ...}
 
     ⚠️ 为什么用 shapely 的 STRtree 而不是自己线性扫 2800+ 个多边形
       线性扫每次判定要做 2800+ 次 `covers`，而 `/api/places` 一次返回
@@ -407,7 +421,8 @@ def _buildIndex(payload) -> dict:
     from shapely.geometry import shape
     from shapely.strtree import STRtree
 
-    districts, provinces = [], []
+    districts, provinces, cityNames = [], [], set()
+    cityNamed = 0
     for province in (payload or {}).get("provinces") or []:
         pName = str(province.get("name") or "")
         pGeom = None
@@ -420,31 +435,38 @@ def _buildIndex(payload) -> dict:
             _LOG.warning("placeNameZh: 省级多边形 %s 构造失败（%s: %s）",
                          pName, type(e).__name__, e)
         if pGeom is not None:
-            # ⚠️ 省级项也存成 **(省, None, geom)** 三元组，与区县项**同形**。
+            # ⚠️ 省级项也存成**四元组**（市/区县填空串），与区县项**同形**。
             #   之前存成二元组，于是共用的 _coveredHit 里 `item[2]` 在省级那条路上
             #   直接 `IndexError: tuple index out of range` —— 也就是
             #   `isInChina()` 一直在**抛异常**（只是别的用例没走到它才没炸）。
-            #   同形之后「多边形项」只有一个形状，_coveredHit 与两棵 STRtree
-            #   都只需要知道「第 3 个元素是几何」。
-            provinces.append((pName, None, pGeom))
+            provinces.append((pName, "", "", pGeom))
         for one in province.get("districts") or []:
             name = str(one.get("name") or "")
             # ⚠️ 数据文件里每条区县都冗余存了所属省（pa/pn），
             #   这样即使某省的省多边形构造失败，区县仍然带得上省名。
             owner = str(one.get("pn") or "") or pName
+            #: 市级名（`cn`，fetch_zh_geo.py 2026-11-28 起写入）。
+            #: ⚠️ 老数据文件没有这个字段 -> 空串 -> 退化成两级名，
+            #:    **不是故障**（ready() 会补一条一次性 warning 说明原因）。
+            city = str(one.get("cn") or "").strip()
             try:
                 geom = shape({"type": "MultiPolygon",
                               "coordinates": _asMultiPolygon(one["g"])})
             except Exception as e:                               # noqa: BLE001
                 _BAD_GEOMETRY += 1
                 continue
-            districts.append((owner, name, geom))
+            districts.append((owner, city, name, geom))
+            if city:
+                cityNamed += 1
+                if city != owner and city != name:
+                    cityNames.add(city)
 
     if not provinces and not districts:
         raise ValueError("数据源里没有任何可用的多边形")
     return {"districts": districts, "provinces": provinces,
-            "tree": STRtree([item[2] for item in districts]) if districts else None,
-            "pTree": STRtree([item[2] for item in provinces]) if provinces else None,
+            "cityNames": sorted(cityNames), "cityNamed": cityNamed,
+            "tree": STRtree([item[_IDX_GEOM] for item in districts]) if districts else None,
+            "pTree": STRtree([item[_IDX_GEOM] for item in provinces]) if provinces else None,
             "badGeometry": _BAD_GEOMETRY,
             # ⚠️ R13（DR-54）：把数据源的**出处与抓取时间**带进索引，供词表端点
             #   在界面上如实标注「这是哪一天的行政区快照」（撤县设区是常态，
@@ -503,10 +525,19 @@ def ready(force: bool = False) -> bool:
         _INDEX = _loadIndex()
         _LOAD_SECONDS = round(time.time() - start, 3)
         _ZH_READY = True
-        _LOG.info("placeNameZh: 数据源就绪（%s），区县 %d / 省级 %d，"
-                  "坏多边形 %d 个，耗时 %.3f s",
-                  _PROVIDER, len(_INDEX["districts"]), len(_INDEX["provinces"]),
+        _LOG.info("placeNameZh: 数据源就绪（%s），区县 %d（其中 %d 带市级名）/ "
+                  "市 %d / 省级 %d，坏多边形 %d 个，耗时 %.3f s",
+                  _PROVIDER, len(_INDEX["districts"]), _INDEX["cityNamed"],
+                  len(_INDEX["cityNames"]), len(_INDEX["provinces"]),
                   _BAD_GEOMETRY, _LOAD_SECONDS)
+        if _INDEX["districts"] and not _INDEX["cityNamed"]:
+            # ⚠️ 必须报出来：数据文件是旧的（没有 cn 字段）时，名字会**静默**
+            #    退回「省 · 区县」—— 而症状正是「河南省 · 涧西区 少了洛阳市」，
+            #    与「代码没改」长得一模一样，不报就永远查不出来。
+            _LOG.warning(
+                "placeNameZh: 数据文件里没有市级名称（cn 字段），"
+                "中文名只能到「省 · 区县」两级；"
+                "重建数据文件请跑 tools\\fetch_zh_geo.py --apply --base <该文件>")
     except Exception as e:                                       # noqa: BLE001
         _INDEX = None
         _ZH_READY = False
@@ -540,12 +571,15 @@ def warmUp() -> dict:
                 "text": REASON_TEXT[REASON_NO_DATA], "seconds": 0.0}
     return {"ready": True, "reason": REASON_OK, "provider": _PROVIDER,
             "districtNum": len(_INDEX["districts"]),
+            "cityNum": len(_INDEX["cityNames"]),
+            "cityNamedNum": _INDEX["cityNamed"],
             "provinceNum": len(_INDEX["provinces"]),
             "badGeometry": _BAD_GEOMETRY,
             "seconds": _LOAD_SECONDS,
-            "text": "就绪（%s，%d 区县 / %d 省级，%.3f s）"
-                    % (_PROVIDER, len(_INDEX["districts"]),
-                       len(_INDEX["provinces"]), _LOAD_SECONDS)}
+            "text": "就绪（%s，%d 区县（%d 带市名）/ %d 市 / %d 省级，%.3f s）"
+                    % (_PROVIDER, len(_INDEX["districts"]), _INDEX["cityNamed"],
+                       len(_INDEX["cityNames"]), len(_INDEX["provinces"]),
+                       _LOAD_SECONDS)}
 
 
 def status() -> dict:
@@ -555,6 +589,8 @@ def status() -> dict:
             "geoFile": _geoFilePath(),
             "loadSeconds": _LOAD_SECONDS, "badGeometry": _BAD_GEOMETRY,
             "districtNum": len(_INDEX["districts"]) if _INDEX else 0,
+            "cityNum": len(_INDEX["cityNames"]) if _INDEX else 0,
+            "cityNamedNum": _INDEX["cityNamed"] if _INDEX else 0,
             "provinceNum": len(_INDEX["provinces"]) if _INDEX else 0,
             "provinceZhCount": len(PROVINCE_ZH_ALL)}
 
@@ -566,22 +602,23 @@ def status() -> dict:
 # ----------------
 #   `zhNameOf()` 是「**坐标 -> 中文名**」（point-in-polygon）。而 R12 之后用户可以在
 #   界面上**手选**一个地名，那时手里没有坐标，只有一句话「这张在朝阳区 / 在外婆家」。
-#   于是需要反过来的那份东西：把**同一个数据源**摊平成一份可选词表（省 · 区县）。
+#   于是需要反过来的那份东西：把**同一个数据源**摊平成一份可选词表（省 · 市 · 区县）。
 #
 # ⚠️⚠️ 词表必须与 `zhNameOf()` 用**同一条拼串规则**（`PLACE_ZH_JOINER` + 同一份 payload）
 # ---------------------------------------------------------------------------
-#   词表里选出来的『北京市 · 朝阳区』与 GPS 算出来的『北京市 · 朝阳区』必须**逐字相同**，
+#   词表里选出来的『河南省 · 洛阳市 · 涧西区』与 GPS 算出来的必须**逐字相同**，
 #   否则两者在 `pb_place.nameZh` 上归并不到一起 —— 症状是地点列表里出现**两条同名项**
 #   （各自都有自己的张数），而且**哪儿都不报错**。这是本功能唯一真正会出错的地方，
-#   所以词表**不新写一份拼串逻辑**，而是复用 `basicSettings.PLACE_ZH_JOINER`。
+#   所以两边**共用同一个** `_composeName()`，谁都不许另写一份 format。
 #
-# ⚠️ 层级只有两级（省级 + 区县级），**没有地级市**
+# ⚠️ 层级是三级（省 + 地级市 + 区县），市名可缺省
 # --------------------------------------------
-#   数据源如此（DataV areas_v3）。于是「同一省内同名区县」无法区分：实测 2840 条
-#   组成的『省 · 区县』里有 **8 组重复**（河北省两个「桥西区」、辽宁两个「铁西区」…）。
-#   ⇒ 词表里**去重后只给一条**，并把 `ambiguous=True` 如实标出来 ——
-#     假装不存在比标明更糟（用户分不清时会以为是自己的操作错了）。
-#     注意：GPS 自动算出来的 `nameZh` 对这 8 组**同样**分不清，两边口径一致，不引入新错。
+#   城区判定精度仍然是区县级（一张多边形 = 一个区县），市名只是**附带的文字**：
+#   数据文件里每条区县带 `cn`（所属地级市名，见 tools/fetch_zh_geo.py）。
+#   · 有市名 -> 『河南省 · 洛阳市 · 涧西区』，同省同名区县（两个「桥西区」）分得开；
+#   · 无市名 -> 『北京市 · 朝阳区』（直辖市/港澳/省直辖县级市本来就没有地级市）。
+#   老数据文件（无 `cn`）会整体退化成两级，`ambiguous` 就会重新出现 ——
+#   词表仍然会如实标出来，不会假装没有。
 
 #: 词表缓存：`{items, names, norm, snapshot}`。⚠️ 与 `_INDEX` **绑定身份** ——
 #: 数据源换了（或测试把 `_INDEX` 重置了）就重建，不做增量维护。
@@ -598,6 +635,23 @@ def _normName(text: str) -> str:
     return "".join(str(text or "").split())
 
 
+def _composeName(province, city, district) -> str:
+    """省/市/区县 -> 显示名。**全站唯一的拼串处**（zhNameOf 与词表共用）。
+
+    · 空段自动跳过（直辖市没有地级市、区县命中时没有省级兜底…）；
+    · 重复段去重（`city == province` 这类数据瑕疵不会拼成「X · X · Y」）。
+
+    ⚠️ 绝不允许在别处再写一遍 `"%s%s%s" % (..., PLACE_ZH_JOINER, ...)`：
+       词表与 GPS 算法只差一个空格就归并不上，而那是**静默**的。
+    """
+    parts = []
+    for one in (province, city, district):
+        text = str(one or "").strip()
+        if text and text not in parts:
+            parts.append(text)
+    return basicSettings.PLACE_ZH_JOINER.join(parts)
+
+
 def _vocab() -> dict:
     """行政区词表（**懒建 + 缓存**）。数据源不可用时返回**空词表**（降级不报错）。"""
     global _VOCAB, _VOCAB_SOURCE
@@ -610,35 +664,39 @@ def _vocab() -> dict:
         _VOCAB_SOURCE = _INDEX
         return _VOCAB
 
-    joiner = basicSettings.PLACE_ZH_JOINER
-    # ① 先数一遍：同一条『省 · 区县』出现几次 -> 判 `ambiguous`
+    # ① 先数一遍：同一条『省 · 市 · 区县』出现几次 -> 判 `ambiguous`
+    #    （有市名之后这个数应当恒为 1；留着它是因为老数据文件会退化成两级，
+    #      那时同名区县又分不开了 —— 词表要如实标出来，而不是假装没问题。）
     times = {}
-    for owner, name, _geom in _INDEX["districts"]:
-        label = "%s%s%s" % (owner, joiner, name)
+    for one in _INDEX["districts"]:
+        label = _composeName(one[_IDX_PROVINCE], one[_IDX_CITY], one[_IDX_DISTRICT])
         times[label] = times.get(label, 0) + 1
     # ② 再按**数据源原顺序**摊平去重（省顺序 -> 区县顺序，界面上分组后仍是这个序）
     items, seen = [], set()
-    for owner, name, _geom in _INDEX["districts"]:
-        label = "%s%s%s" % (owner, joiner, name)
+    for one in _INDEX["districts"]:
+        owner, city, name = (one[_IDX_PROVINCE], one[_IDX_CITY], one[_IDX_DISTRICT])
+        label = _composeName(owner, city, name)
         if label in seen:
             continue
         seen.add(label)
-        items.append({"label": label, "province": owner, "district": name,
-                      "level": "district", "ambiguous": times[label] > 1})
+        items.append({"label": label, "province": owner, "city": city or None,
+                      "district": name, "level": "district",
+                      "ambiguous": times[label] > 1})
     # ③ 省级也进词表：用户可能只知道到省（实测库里已有一行 nameZh='广东省'，
     #    就是 GPS 命中了省级多边形但没落进任何区县的那种）。
     for one in _INDEX["provinces"]:
-        pName = str(one[0] or "")
+        pName = str(one[_IDX_PROVINCE] or "")
         if not pName or pName in seen:
             continue
         seen.add(pName)
-        items.append({"label": pName, "province": pName, "district": "",
-                      "level": "province", "ambiguous": False})
+        items.append({"label": pName, "province": pName, "city": None,
+                      "district": "", "level": "province", "ambiguous": False})
     _VOCAB = {"items": items, "names": seen,
               "norm": {_normName(one["label"]): one["label"] for one in items},
               "snapshot": {"provider": _PROVIDER,
                            "fetchedAt": str(_INDEX.get("fetchedAt") or ""),
                            "districtNum": len(_INDEX["districts"]),
+                           "cityNum": len(_INDEX["cityNames"]),
                            "provinceNum": len(_INDEX["provinces"]),
                            "labelNum": len(items),
                            "source": str(_INDEX.get("source") or "")}}
@@ -691,11 +749,11 @@ def _blank(placeCode: str, reason: str) -> dict:
     """统一的无中文名返回。**所有失败分支都必须走它**（不许各写各的 dict）。"""
     return {"placeCode": str(placeCode or ""), "nameZh": None,
             "source": ZH_SOURCE_NONE, "reason": reason,
-            "province": None, "district": None}
+            "province": None, "city": None, "district": None}
 
 
 def _coveredHit(index: dict, treeKey: str, itemsKey: str, lat: float, lon: float) -> list:
-    """在 treeKey 上查 bbox 候选，再做**精确**覆盖判定。返回命中的 items 三元组。
+    """在 treeKey 上查 bbox 候选，再做**精确**覆盖判定。返回命中的 items 四元组。
 
     ⚠️ STRtree.query 的返回形态随 shapely 版本变：**2.x 返回下标，1.x 返回几何对象**。
        认错的后果不是报错，而是「命中的区县」变成**随机一条** ——
@@ -720,7 +778,7 @@ def _coveredHit(index: dict, treeKey: str, itemsKey: str, lat: float, lon: float
             index_ = int(one)
         except (TypeError, ValueError):       # 返回的是几何对象（shapely 1.x）
             _warnOnce("STRtree.query 不返回下标（shapely 版本？），已降级为线性扫")
-            return [item for item in items if item[2].covers(point)]
+            return [item for item in items if item[_IDX_GEOM].covers(point)]
         if not 0 <= index_ < len(items):      # 下标越界 = 数据与索引不同步
             _warnOnce("STRtree 下标 %r 越界（共 %d 个），已跳过该候选"
                       % (index_, len(items)))
@@ -729,7 +787,7 @@ def _coveredHit(index: dict, treeKey: str, itemsKey: str, lat: float, lon: float
         # covers() 而不是 contains()：点在**边界上**也算落在这个区县。
         # 差这一条的后果是「正好站在区县界上的那个地点」偶发查不到，
         # 而它下次 rebuild 又查到了 —— 表现为「同一个地点中文名时有时无」。
-        if item[2].covers(point):
+        if item[_IDX_GEOM].covers(point):
             out.append(item)
     return out
 
@@ -759,13 +817,19 @@ def isInChina(lat, lon) -> bool:
 
 def zhNameOf(placeCode: str, placeName: str = "", centerLat=None,
              centerLon=None) -> dict:
-    """给一个地点算中文名。返回 `{nameZh, source, reason, province, district}`。
+    """给一个地点算中文名。返回 `{nameZh, source, reason, province, city, district}`。
 
     口径
     ----
-      nameZh  = "<省级中文> · <区县中文>"，如「新疆维吾尔自治区 · 阿勒泰市」
+      nameZh  = "<省级> · <地级市> · <区县>"，如「河南省 · 洛阳市 · 涧西区」
+                （市名缺失时自动少一段：「北京市 · 朝阳区」）
       source  = 0 无 / 2 行政区 / 3 手工（本函数**不产出 3**）
       reason  = 见 REASON_* ；**每个分支都有明确 reason**，便于计数排障
+
+    ⚠️ 市级名是**区县项的附带文字**（数据文件里的 `cn`），不是独立判定：
+       判定精度仍然是「点落在哪个区县多边形」，市名只用于把同名区县分开、
+       让地址看起来完整。老数据文件没有 `cn` 时退化成两级（不是故障，
+       ready() 会补一条 warning 说明）。
 
     ⚠️ 三类必须给 None 的情形
       ① centerLat/centerLon 为空（手工建的地点、照片全无 GPS）
@@ -796,10 +860,11 @@ def zhNameOf(placeCode: str, placeName: str = "", centerLat=None,
     #     （DataV 的区县本应互斥，但「飞地 / 沿海 islands」确实会命中两条。
     #       静默取第一个的后果是「同一批照片里两个地点其实是同一个区县」被掩盖。）
     if len(hits) > 1:
-        names = sorted(set("%s·%s" % (h[0], h[1]) for h in hits))
+        names = sorted(set(_composeName(h[_IDX_PROVINCE], h[_IDX_CITY],
+                                        h[_IDX_DISTRICT]) for h in hits))
         _LOG.warning("placeNameZh: %s 命中 %d 个区县多边形（%s）—— 数据重叠，"
                      "取面积最大的一个", placeCode, len(hits), ", ".join(names))
-        hits = [max(hits, key=lambda h: h[2].area)]
+        hits = [max(hits, key=lambda h: h[_IDX_GEOM].area)]
         overlap = True
     else:
         overlap = False
@@ -810,16 +875,18 @@ def zhNameOf(placeCode: str, placeName: str = "", centerLat=None,
             return _blank(placeCode, REASON_OUTSIDE)
         # 境内但无区县（台湾省无区县要素 / 数据集缺口）-> 只给省级中文
         pHit = _coveredHit(_INDEX, "pTree", "provinces", lat, lon)
-        fallbackProvince = pHit[0][0] if pHit else ""
+        fallbackProvince = pHit[0][_IDX_PROVINCE] if pHit else ""
         finalProvince = provinceZh or fallbackProvince
         if not finalProvince:
             return _blank(placeCode, REASON_NO_PROVINCE)
         return {"placeCode": str(placeCode or ""), "nameZh": finalProvince,
                 "source": ZH_SOURCE_ADMIN, "reason": REASON_INSIDE_PROVINCE,
-                "province": finalProvince, "district": None,
+                "province": finalProvince, "city": None, "district": None,
                 "overlap": overlap}
 
-    ownerProvince, districtName, _geom = hits[0]
+    ownerProvince, ownerCity, districtName = (hits[0][_IDX_PROVINCE],
+                                              hits[0][_IDX_CITY],
+                                              hits[0][_IDX_DISTRICT])
     # ⚠️ 省级中文以**哪个**为准：映射表（按 placeName 的 admin1）还是多边形
     #   （按坐标实际落在哪个省）？两者都是坐标推出来的，理论上应当一致。
     #   实测会不一致：比如 placeName 写 "CN, Beijing, X" 而坐标其实在新疆，
@@ -832,8 +899,10 @@ def zhNameOf(placeCode: str, placeName: str = "", centerLat=None,
                      "（%s）—— 已采用后者", provinceZh, ownerProvince, placeName)
         provinceZh = ""
     finalProvince = provinceZh or ownerProvince
-    nameZh = ("%s%s%s" % (finalProvince, basicSettings.PLACE_ZH_JOINER, districtName)
-              if finalProvince else districtName)
+    # ⚠️ 拼串**只走 `_composeName`**（与词表共用同一个函数）。
+    #    另写一份 format 的话，词表选出来的名字与这里算出来的可能差一个空格 ——
+    #    那是「地点列表两条同名项」的来源，而且哪儿都不报错。
+    nameZh = _composeName(finalProvince, ownerCity, districtName)
     if not provinceZh and ownerProvince:
         # 走了兜底：值得留一条 info，便于发现「映射表该补写法了」
         _LOG.info("placeNameZh: %s 的 admin1 写法不在映射表里，"
@@ -846,7 +915,7 @@ def zhNameOf(placeCode: str, placeName: str = "", centerLat=None,
             #   中文名仍然写库 —— 取面积最大的那个是合理推断，
             #   但「这里是推断出来的」这件事必须留在 reason 里。
             "reason": REASON_OVERLAP if overlap else REASON_OK,
-            "province": finalProvince,
+            "province": finalProvince, "city": ownerCity or None,
             "district": districtName, "overlap": overlap}
 
 
@@ -893,6 +962,26 @@ def _placesPendingNameSource() -> list:
         (comGD.DEL_FLAG_NO, NAME_SOURCE_GEO))
 
 
+def _placesGeoNamed() -> list:
+    """`nameSource='geo'` 且 `nameZh` 非空的行（**只给显式刷新用**，见 refreshGeo）。
+
+    ⚠️ 为什么不放进 `rebuildNameZh()` 的默认候选集：
+       默认口径是「只填空、绝不覆盖」，那条纪律保证「跑一遍 rebuild 不会
+       悄悄改掉用户看到的名字」。而地理位置是**派生值**，数据集升级
+       （比如给数据文件补了市级名）后旧值会一直停在两级 —— 两种诉求都有，
+       所以把"按新数据集重算 geo 名"做成**显式开关**，绝不由自动流程触发。
+    ⚠️ `manual` 行**永远不在这条查询里**（SQL 层就不给机会）。
+    """
+    return query.selectList(
+        "SELECT g.placeCode AS placeCode, g.placeName AS placeName,"
+        " g.centerLat AS centerLat, g.centerLon AS centerLon, g.nameZh AS nameZh"
+        " FROM pb_place g"
+        " WHERE g.delFlag = %s AND g.nameSource = %s"
+        "   AND g.nameZh IS NOT NULL AND g.nameZh <> ''"
+        " ORDER BY g.recID ASC",
+        (comGD.DEL_FLAG_NO, NAME_SOURCE_GEO))
+
+
 def countManualNames() -> int:
     """`nameSource='manual'` 的行数 —— 它们是**任何自动流程都不得覆盖**的行。"""
     if not query.tableExists("pb_place"):
@@ -903,10 +992,11 @@ def countManualNames() -> int:
         (comGD.DEL_FLAG_NO, NAME_SOURCE_MANUAL), default=0) or 0)
 
 
-def rebuildNameZh(dryRun: bool = False, dbFile: str = None) -> dict:
+def rebuildNameZh(dryRun: bool = False, dbFile: str = None,
+                  refreshGeo: bool = False) -> dict:
     """遍历 pb_place，为**还没有 nameZh** 的行补中文名。
 
-    ⚠️⚠️ **绝不覆盖已有的 nameZh**（DR-28 + R12/DR-53 的收紧版）
+    ⚠️⚠️ **默认绝不覆盖已有的 nameZh**（DR-28 + R12/DR-53 的收紧版）
     --------------------------------------------------------
       候选集见 `_placesPendingNameSource()`：**`nameSource='manual'` 的行
       （R12 的 B 重命名、A 的自由输入地名）根本不在里面** ——
@@ -914,6 +1004,15 @@ def rebuildNameZh(dryRun: bool = False, dbFile: str = None) -> dict:
       这条是 `nameZh` 敢做成非派生列的**前提**：一旦允许覆盖，
       「用户辛辛苦苦把「阿勒泰市」改成「我家」」会在下一次 rebuild 时消失，
       而且不报错。
+
+    `refreshGeo=True`（**显式开关，自动流程永不传**）
+    ------------------------------------------------
+      把 `nameSource='geo'` 且**已有名字**的行按当前数据源重算一遍，值变了才写。
+      用途：数据文件升级（例如 2026-11-28 给区县补了市级名 `cn`）之后，
+      让老行从「河南省 · 涧西区」升级成「河南省 · 洛阳市 · 涧西区」。
+      ⚠️ 仍然**一个 `manual` 行都不碰**（SQL 层就排除了）；
+      ⚠️ 算不出来（境外/无坐标/数据源缺失）时**保留旧值**，绝不写 NULL ——
+         「升级失败」不该表现成「名字没了」。
 
     统计口径
     --------
@@ -927,6 +1026,9 @@ def rebuildNameZh(dryRun: bool = False, dbFile: str = None) -> dict:
       manualFilled  上面 filled 里 `source=1`（手工行）的条数。
                     ⚠️ 单独报出来：手工行被补了中文名是**用户没要求的行为**，
                     必须让人看见，而不是混在 filled 里
+      refreshGeo  本次是否开了显式刷新
+      refreshed   上面刷新里**真的改了值**的行数（dry-run 时是"将改"）
+      refreshKept 刷新时因为「算不出来」或「值没变」而保留旧值的行数
 
     dryRun
     ------
@@ -1004,12 +1106,49 @@ def rebuildNameZh(dryRun: bool = False, dbFile: str = None) -> dict:
         else:
             _LOG.error("rebuildNameZh: 写 nameZh 失败（影响 0 行）placeCode=%s", code)
 
+    refreshed = refreshKept = 0
+    # ⚠️ 刷新样例**单独一个列表**，不能共用上面的 samples：
+    #    `samples` 会被「算不出名字的候选行」先占满（实测老库里就有 20 条无坐标行），
+    #    共用的话刷新的样例一条都进不去 —— 而刷新恰恰是最需要人核对的那批。
+    refreshSamples = []
+    if refreshGeo:
+        for one in _placesGeoNamed():
+            code = str(one.get("placeCode") or "")
+            oldZh = str(one.get("nameZh") or "").strip()
+            got = zhNameOf(code, str(one.get("placeName") or ""),
+                           one.get("centerLat"), one.get("centerLon"))
+            newZh = str(got.get("nameZh") or "").strip()
+            reason = str(got.get("reason") or "")
+            # 算不出来 / 值没变 -> **保留旧值**（升级失败不能表现成"名字没了"）
+            if not newZh or newZh == oldZh:
+                refreshKept += 1
+                continue
+            byReason[reason] = byReason.get(reason, 0) + 1
+            if len(refreshSamples) < 20:
+                refreshSamples.append({"placeCode": code,
+                                       "placeName": str(one.get("placeName") or ""),
+                                       "oldNameZh": oldZh, "nameZh": newZh,
+                                       "reason": reason, "refresh": True})
+            if dryRun:
+                refreshed += 1
+                continue
+            # ⚠️ 只改 nameZh，**不动 nameSource**（它已经是 geo，改了反而多一次写）
+            rtn = sqliteCommon.updateTableGeneral(
+                "pb_place", "placeCode = %s", (code,),
+                {"nameZh": newZh, "modifyYMDHMS": now})
+            if rtn and rtn > 0:
+                refreshed += 1
+            else:
+                _LOG.error("rebuildNameZh(refresh): 写 nameZh 失败 placeCode=%s", code)
+
     out = {"candidates": len(rows), "filled": filled, "manualFilled": manualFilled,
            "backfilled": backfilled, "manualRows": countManualNames(),
            "byReason": byReason, "samples": samples, "dryRun": bool(dryRun),
+           "refreshGeo": bool(refreshGeo), "refreshed": refreshed,
+           "refreshKept": refreshKept, "refreshSamples": refreshSamples,
            "provider": _PROVIDER, "ready": bool(_ZH_READY),
            "elapsed": round(time.time() - started, 2)}
-    if (filled or backfilled) and not dryRun:
+    if (filled or backfilled or refreshed) and not dryRun:
         # ⚠️ 必须让 placeStore 的 placeName->nameZh 快照失效：
         #   否则「同一个进程里跑完回填、紧接着调 /api/photos」看到的还是旧值，
         #   而库里已经是新的 —— 排障时会得出「回填没生效」的**错误结论**。
@@ -1052,13 +1191,18 @@ def _selfCheck(rebuild: bool = False) -> int:
           % (len(PROVINCE_EN_ZH), len(covered), missing or "无"))
     print("坏多边形              : %d 个" % _BAD_GEOMETRY)
 
-    report = rebuildNameZh(dryRun=not rebuild)
+    refresh = "--refresh" in sys.argv[1:]
+    report = rebuildNameZh(dryRun=not rebuild, refreshGeo=refresh)
     print("")
-    print("---- rebuildNameZh（%s）----"
-          % ("实跑" if rebuild else "dry-run，未写库"))
+    print("---- rebuildNameZh（%s%s）----"
+          % ("实跑" if rebuild else "dry-run，未写库",
+             " + refreshGeo（按当前数据源重算 geo 名）" if refresh else ""))
     print("  候选行（nameZh 为空）  : %d" % report["candidates"])
     print("  将补中文名             : %d（其中手工行 %d）"
           % (report["filled"], report["manualFilled"]))
+    if refresh:
+        print("  geo 名刷新             : 将改 %d 行 / 保留 %d 行（manual 行一律不碰）"
+              % (report["refreshed"], report["refreshKept"]))
     print("  reason 分布            :")
     for reason, count in sorted(report["byReason"].items(), key=lambda kv: -kv[1]):
         print("      %-18s %4d   %s" % (reason, count,

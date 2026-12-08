@@ -53,7 +53,9 @@ reverse_geocoder
 #              都只有「编码 + 中文名」、**没有多边形**，做不了 point-in-polygon。
 #              所以数据源改成**本地数据文件**：
 #              code\src\data\china_district.json.gz（tools\fetch_zh_geo.py 产出，
-#              DataV.GeoAtlas 34 省 / 2840 区县，5.7MB gzip，**已入库**）。
+#              DataV.GeoAtlas 34 省 / 2840 区县，5.8MB gzip，**已入库**；
+#              2026-11-28 起每个区县项带 `cn`（所属地级市名），
+#              于是显示名是「省 · 市 · 区县」，不是只有「省 · 区县」）。
 #              `amap-geo` 这行保留在**可选段**：谁装了谁先用，且降级路径
 #              （包缺失 -> 只记一次 warning、nameZh 全 NULL、界面回退英文）
 #              必须真的被跑到过，而不是「反正包不存在，代码可以不写」。

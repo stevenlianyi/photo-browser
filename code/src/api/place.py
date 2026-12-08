@@ -9,7 +9,7 @@
 #   GET   /api/places                       地点列表（字典；groupByNameZh=1 按中文名归并）
 #   POST  /api/places/rebuild               重建地点字典（幂等，从 browse.py 原样搬来）
 #   GET   /api/places/rebuild               **只为保住 405**，见下面「为什么单列这一条」
-#   GET   /api/places/districts             行政区词表（省 · 区县，供"从行政区选地名" · R13/DR-54）
+#   GET   /api/places/districts             行政区词表（省 · 市 · 区县，供"从行政区选地名" · R13/DR-54）
 #   GET   /api/places/{placeCode}           地点详情（含同组下钻 placeCodes / members）
 #   PATCH /api/places/{placeCode}           地点重命名（DR-53；只改 nameZh + nameSource，见该函数）
 #   GET   /api/places/{placeCode}/photos    该地点的照片（分页 + 全年份计数）
@@ -687,12 +687,12 @@ def placesRebuildOnlyPost():
 #    否则会被那个参数段通配吃掉，症状是 `GET /api/places/districts` 返回
 #    「404 这个地点不存在」（而不是词表），调用方一头雾水。
 @router.get("/places/districts",
-            summary="行政区词表（省 · 区县；供「从行政区选地名」）")
+            summary="行政区词表（省 · 市 · 区县；供「从行政区选地名」）")
 def listDistricts(keyword: str = Query(default=None,
-                                      description="按名字过滤（省名或区县名里包含即可）"),
+                                      description="按名字过滤（省名/市名/区县名里包含即可）"),
                   limit: int = Query(default=200, ge=0, le=3000,
-                                     description="返回条数上限；0 = 不限（全量约 2866 条）")):
-    """把**离线地理数据集**摊平成一份可选词表：`省 · 区县`（去重）+ 34 个省级名。
+                                     description="返回条数上限；0 = 不限（全量约 2874 条）")):
+    """把**离线地理数据集**摊平成一份可选词表：`省 · 市 · 区县`（去重）+ 34 个省级名。
 
     为什么要有这个端点（R13 · DR-54）
     --------------------------------
@@ -703,10 +703,11 @@ def listDistricts(keyword: str = Query(default=None,
 
     口径（与 `zhNameOf` 同一份规则，**不另写拼串**）
     ----------------------------------------------
-      · 层级只有**两级**（数据源如此）：省级 + 区县级，**没有地级市**
-      · `ambigous=True` = 同一省内还有同名区县，**这份数据区分不了**（实测 8 组：
-        河北省两个「桥西区」、辽宁两个「铁西区」…）。如实标出来，而不是假装没有
-        ——GPS 自动算出来的 `nameZh` 对这 8 组**同样**分不清，两边口径一致
+      · 层级是**三级**：省级 + 地级市 + 区县级。市名来自数据文件的 `cn`
+        （tools/fetch_zh_geo.py 补），**可缺省** —— 直辖市/港澳/省直辖县级市
+        本来就没有地级市，那时标签是「北京市 · 朝阳区」两段
+      · `ambigous=True` = 同名区县。有市名之后实测恒为 0；老数据文件（无 `cn`）
+        会退化成两级，那时会重新出现 —— 词表照样如实标出来，而不是假装没有
       · 顺序 = 数据源原顺序（省级分组、组内区县按数据源序）；找具体某个区县靠
         `keyword` 过滤，不靠翻列表
       · 数据源不可用 -> **空列表 + `ready=False`**（降级不报错，界面回落到只剩"自由输入"）
