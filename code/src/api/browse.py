@@ -62,6 +62,7 @@ from database import queryCommon as query                         # noqa: E402
 from database.auto_generated import sqliteCommon as sqliteCommon  # noqa: E402
 from engine.match import bucket as bucket                         # noqa: E402
 from processor.album import dirPath as albumDirPath               # noqa: E402
+from processor.contact import personQuery as personQueryMod       # noqa: E402
 from processor.place import placeStore as placeStore              # noqa: E402
 
 from fastapi import APIRouter, Query                              # noqa: E402
@@ -667,6 +668,9 @@ def listPhotos(page: int = Query(default=1, ge=1),
                personCodes: str = Query(default=None,
                                         description="多人，逗号分隔；配合 mode=and|or"),
                mode: str = Query(default="or", description="多人语义：or 任一 / and 合影"),
+               personQuery: str = Query(default=None,
+                                        description="人名表达式：`A + B` 合影（组间 AND）；"
+                                                    "组内模糊命中多人时按 OR"),
                shotYearFrom: int = Query(default=None, description="拍摄年下界（含）"),
                shotYearTo: int = Query(default=None, description="拍摄年上界（含）"),
                placeName: str = Query(default=None, description="地点精确匹配（非模糊）"),
@@ -696,6 +700,19 @@ def listPhotos(page: int = Query(default=1, ge=1),
       ⚠️ 关联走 `pb_photo_person`（照片 × 人），**不是** `pb_face` ——
          关联表才是「这张照片里有没有这个人」的权威，且有
          `idx_pb_photo_person_personCode` 索引可用。
+
+    人名表达式（`personQuery`）—— 多人搜索
+    --------------------------------------
+      `personQuery=luwen + steven`（全角 `＋` 也认）表示**合影**：
+      每个 token 是一个**组**，组内任一人命中即可（输 `bai` 可能命中多个白姓人），
+      组间必须同时满足（照片里要各出现至少一人）。落到 SQL 是每组一个 EXISTS：
+        `EXISTS (... pp.personCode IN (该组解析出的 codes))`
+      ⚠️ 与 `personCodes/mode` **正交可叠加**：前者是「这些 code 全部同框」，
+         后者是「每组任一人、组间同框」。两者同时给就是双重 AND。
+      ⚠️ 任一 token 查无此人时**直接返回空页**（total=0），绝不退化成
+         「不筛选全库」—— 输入 `luwen + stevn` 却看到全库照片是最坏的误导。
+      ⚠️ 解析全部走 `processor.contact.personQuery`（唯一出口）：
+         本函数只把解析结果翻译成 WHERE 片段，不自己拼 LIKE / IN 规则。
 
     ⚠️ `placeName` 是**精确匹配**而不是 LIKE：地点来自逆地理编码，
        「北京」和「北京市」在库里就是两个不同的字符串，
@@ -755,6 +772,21 @@ def listPhotos(page: int = Query(default=1, ge=1),
             where.append("p.photoCode IN (SELECT pp.photoCode FROM pb_photo_person pp"
                          " WHERE pp.personCode IN (%s))" % marks)
             values.extend(codes)
+
+    # 多人搜索（人名表达式）：每组一个 EXISTS，组间 AND（合影）。
+    # ⚠️ 任一 token 查无此人 -> 空页。**不能**跳过该组：跳过 = 不筛选全库，
+    #    用户输错一个字母却看到所有照片，是最有误导性的失败方式。
+    if personQuery:
+        try:
+            parsed = personQueryMod.resolve(personQuery)
+        except personQueryMod.PersonQueryError as exc:
+            raise dto.ApiError(dto.CODE_PARAM_INVALID, str(exc))
+        if parsed["unmatched"] or not parsed["tokens"]:
+            return dto.pageBody([], 1, s, 0)
+        for group in parsed["tokens"]:
+            groupSql, groupValues = personQueryMod.photoExistsSql("p", group["codes"])
+            where.append(groupSql)
+            values.extend(groupValues)
 
     # DR-42：按**有效拍摄年**筛。人工把一张翻拍件修正成 1960 之后，
     # 它必须能被「1956-1965」这类区间筛出来 —— 用裸 p.shotYear 的话
@@ -1062,6 +1094,9 @@ def listPersons(page: int = Query(default=1, ge=1),
                 size: int = Query(default=dto.DEFAULT_PAGE_SIZE),
                 keyword: str = Query(default=None,
                                      description="姓名/拼音/ 邮箱 / 电话 模糊匹配"),
+                personQuery: str = Query(default=None,
+                                         description="多个人名，用 + 分隔；"
+                                                     "任一人名命中即可（OR）"),
                 category: str = Query(default=None,
                                       description="分类筛选（family/friend/colleague...）"),
                 familyGroupCode: str = Query(default=None, description="家庭组筛选"),
@@ -1083,6 +1118,14 @@ def listPersons(page: int = Query(default=1, ge=1),
       取回一页之后还会用批量聚合的结果**再排一次**，两处同键同向，
       目的是让响应里的 items 顺序与 SQL 分页顺序严格一致（不依赖数据库
       对相关子查询的求值顺序）。
+
+    多人搜索（`personQuery`）
+    ----------------------
+      `personQuery=luwen + steven` 列出匹配**任一人名**的人（OR）。
+      token 的识别口径与 `keyword` 完全相同（姓名 / 拼音 / 姓氏 / 邮箱 / 电话），
+      实现集中在 `processor.contact.personQuery`，本端点只翻译成 WHERE 片段。
+      ⚠️ 与照片流的 AND（合影）语义**刻意不同**：人物库是「找人」，
+         `A + B` 的直觉是「把 A 和 B 都列出来」，不是「找一个同时叫 A 和 B 的人」。
     """
     p, s = dto.clampPage(page, size)
     if orderBy not in PERSON_SORT_SQL:
@@ -1108,10 +1151,29 @@ def listPersons(page: int = Query(default=1, ge=1),
         #   不加它的话搜索框只认汉字 —— 看着能用，实际上半个名字库搜不到。
         #   ⚠️ 它**不在**下面的 SELECT 列表里，也**不进** personSummary：
         #   派生列不该出现在响应里（前端 PersonForm 会「看得见摸不着」）。
-        where.append("(p.displayName LIKE %s OR p.displayNamePinyin LIKE %s"
-                     " OR p.familyName LIKE %s OR p.email LIKE %s OR p.phone LIKE %s)")
-        like = "%%%s%%" % str(keyword)
-        values.extend([like, like, like, like, like])
+        #   匹配五列的规则只在 personQuery.keywordCondition 一处实现。
+        keywordSql, keywordValues = personQueryMod.keywordCondition("p", keyword)
+        where.append(keywordSql)
+        values.extend(keywordValues)
+    if personQuery:
+        # 人物库的多人搜索是 **OR**：`luwen + steven` 列出这两个人。
+        # ⚠️ 这里不能用照片那套 AND：单人档案不可能同时叫两个名字，
+        #    AND 会得到一个恒空列表 —— 看起来像「搜坏了」。
+        # ⚠️ 拼错一个人名不影响其他人名的结果（部分 unmatched 直接忽略）；
+        #    但**全部**查无此人时返回空列表，不能退化成整个名册。
+        try:
+            parsed = personQueryMod.resolve(personQuery)
+        except personQueryMod.PersonQueryError as exc:
+            raise dto.ApiError(dto.CODE_PARAM_INVALID, str(exc))
+        if not parsed["tokens"]:
+            where.append("1 = 0")
+        else:
+            ors = []
+            for group in parsed["tokens"]:
+                oneSql, oneValues = personQueryMod.keywordCondition("p", group["token"])
+                ors.append(oneSql)
+                values.extend(oneValues)
+            where.append("(" + " OR ".join(ors) + ")")
     if category:
         where.append("EXISTS (SELECT 1 FROM pb_person_category c"
                      " WHERE c.personCode = p.personCode AND c.category = %s"

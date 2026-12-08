@@ -26,6 +26,7 @@ import { usePhotosStore } from '@/store/photos'
 import { useSettingsStore } from '@/store/settings'
 import { placeDisplayName, placeRawName } from '@/api/place'
 import { formatCount } from '@/utils/format'
+import { hasPersonQuery, personQueryTokens } from '@/utils/personQuery'
 // 进照片详情要**声明来源**：详情页的「返回」才知道该回哪（见 utils/photoReturn.js）
 import { currentSource, photoDetailLink } from '@/utils/photoReturn'
 
@@ -43,6 +44,17 @@ const viewMode = computed(() => settings.photoViewMode)
 const filters = photos.filters
 
 /**
+ * 搜索框里的多人表达式（`luwen + steven`）拆出来的名字，仅用于**提示文案**。
+ *
+ * ⚠️ 真正的人名解析（姓名/拼音 -> personCode）在后端，这里只判断
+ *    「这串输入算不算多人表达式」并把它展示给用户确认（尤其用于解释
+ *    空结果：三个人名可能根本凑不出一张合影）。
+ */
+const multiPersonTokens = computed(() =>
+  hasPersonQuery(filters.keyword) ? personQueryTokens(filters.keyword) : [],
+)
+
+/**
  * 把 URL 上的筛选带进 store（R5）。
  *
  * ⚠️ 为什么必须有这一步：人物详情页的「去过的地方」跳过来的是
@@ -58,7 +70,9 @@ const filters = photos.filters
 function applyQuery() {
   const query = route.query || {}
   const next = {
-    keyword: String(query.keyword || ''),
+    // 多人表达式回填到**同一个搜索框**：`?personQuery=luwen + steven`
+    // 与 `?keyword=...` 都写进 filters.keyword，提交时再由 store 按 `+` 路由。
+    keyword: String(query.keyword || query.personQuery || ''),
     personCode: String(query.personCode || ''),
     placeName: String(query.placeName || ''),
     shotYearFrom: query.shotYearFrom ? Number(query.shotYearFrom) : '',
@@ -240,19 +254,24 @@ function isEager(index) {
     <!-- 筛选条 -->
     <section class="pb-card p-3" aria-label="筛选条件">
       <div class="flex flex-wrap items-center gap-3">
-        <div class="flex items-center gap-2">
-          <label class="pb-hint" for="ph-keyword">关键词</label>
-          <el-input
-            id="ph-keyword"
-            v-model="filters.keyword"
-            class="w-44"
-            placeholder="路径 / 地点 / 机型"
-            clearable
-          >
-            <template #prefix>
-              <Search class="h-4 w-4 text-ink-weak" aria-hidden="true" />
-            </template>
-          </el-input>
+        <div class="flex flex-col gap-1">
+          <div class="flex items-center gap-2">
+            <label class="pb-hint" for="ph-keyword">关键词</label>
+            <el-input
+              id="ph-keyword"
+              v-model="filters.keyword"
+              class="w-56"
+              placeholder="路径 / 地点 / 机型（多人：A + B）"
+              clearable
+            >
+              <template #prefix>
+                <Search class="h-4 w-4 text-ink-weak" aria-hidden="true" />
+              </template>
+            </el-input>
+          </div>
+          <p v-if="multiPersonTokens.length" class="pl-10 pb-hint">
+            按合影筛选：{{ multiPersonTokens.join(' 且 ') }}
+          </p>
         </div>
 
         <div class="flex items-center gap-2">
@@ -384,7 +403,12 @@ function isEager(index) {
         v-else-if="!photos.items.length"
         class="pb-card px-4 py-12 text-center text-body text-ink-weak"
       >
-        没有符合条件的照片。
+        <template v-if="multiPersonTokens.length">
+          没有同时包含「{{ multiPersonTokens.join('、') }}」的照片。
+          多人搜索要求这些人都出现在<b>同一张</b>照片里；请减少人名，或检查姓名的
+          汉字 / 全拼 / 拼音首字母是否拼对。
+        </template>
+        <template v-else>没有符合条件的照片。</template>
         <el-button
           v-if="photos.hasFilter"
           class="ml-2"

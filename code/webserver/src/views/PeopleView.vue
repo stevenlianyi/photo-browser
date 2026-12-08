@@ -29,11 +29,22 @@ import PersonForm from '@/components/common/PersonForm.vue'
 import { createContact, disableContact, getImpact, patchContact } from '@/api/contacts'
 import { PERSON_CATEGORIES, usePersonsStore } from '@/store/persons'
 import { useReviewStore } from '@/store/review'
+import { hasPersonQuery, personQueryTokens } from '@/utils/personQuery'
 
 const persons = usePersonsStore()
 const review = useReviewStore()
 const router = useRouter()
 const filters = persons.filters
+
+/**
+ * 多人检索（`luwen + steven`）拆出的名字，仅用于提示文案。
+ *
+ * ⚠️ 人物库的 `+` 是 **OR**（列出匹配任一人名的人）—— 单人档案不可能
+ *    同时叫两个名字。与照片流的「合影 AND」刻意不同，所以提示语是「或」。
+ */
+const multiPersonTokens = computed(() =>
+  hasPersonQuery(filters.keyword) ? personQueryTokens(filters.keyword) : [],
+)
 
 /** 编辑抽屉 / 停用对话框作用于谁 */
 const editTarget = ref(null)
@@ -211,19 +222,24 @@ async function confirmDisable() {
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <div class="flex items-center gap-2">
-          <label class="pb-hint" for="pp-search">搜索</label>
-          <el-input
-            id="pp-search"
-            v-model="filters.keyword"
-            class="w-56"
-            placeholder="姓名 / 拼音 / 邮箱 / 电话"
-            clearable
-          >
-            <template #prefix>
-              <Search class="h-4 w-4 text-ink-weak" aria-hidden="true" />
-            </template>
-          </el-input>
+        <div class="flex flex-col gap-1">
+          <div class="flex items-center gap-2">
+            <label class="pb-hint" for="pp-search">搜索</label>
+            <el-input
+              id="pp-search"
+              v-model="filters.keyword"
+              class="w-64"
+              placeholder="姓名 / 拼音 / 邮箱 / 电话（多人用 + 分隔）"
+              clearable
+            >
+              <template #prefix>
+                <Search class="h-4 w-4 text-ink-weak" aria-hidden="true" />
+              </template>
+            </el-input>
+          </div>
+          <p v-if="multiPersonTokens.length" class="pl-9 pb-hint">
+            列出匹配：{{ multiPersonTokens.join(' 或 ') }}
+          </p>
         </div>
 
         <div class="flex items-center gap-2">
@@ -358,7 +374,13 @@ async function confirmDisable() {
       class="pb-card px-4 py-12 text-center text-body text-ink-weak"
     >
       <FolderSearch class="mx-auto mb-2 h-6 w-6" aria-hidden="true" />
-      没有符合筛选条件的人。搜索支持汉字、全拼（wangxiaoming）与拼音首字母（wxm）。
+      <template v-if="multiPersonTokens.length">
+        没有匹配「{{ multiPersonTokens.join('、') }}」中任何一个人名的人。
+        多人检索用 + 分隔（如 luwen + steven）；每个人名支持汉字、全拼与拼音首字母。
+      </template>
+      <template v-else>
+        没有符合筛选条件的人。搜索支持汉字、全拼（wangxiaoming）与拼音首字母（wxm）。
+      </template>
       <el-button class="ml-2" size="small" @click="persons.resetFilters()">清除筛选</el-button>
     </section>
 

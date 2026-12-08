@@ -12,6 +12,7 @@ import { computed, ref } from 'vue'
 import { getPhoto, getTimeline, listPhotos, listPersons } from '@/api/browse'
 // ⚠️ 地点封装在 api/place.js（R5 起的唯一出口），不再从 browse.js 引
 import { listPlaces } from '@/api/place'
+import { hasPersonQuery, normalizePersonQuery } from '@/utils/personQuery'
 
 /** 与后端 dto.DEFAULT_PAGE_SIZE 对齐；单页上限由后端 le 限制 */
 export const DEFAULT_PAGE_SIZE = 60
@@ -120,10 +121,17 @@ export const usePhotosStore = defineStore('photos', () => {
    *   `undefined` 的键会被 axios 整个丢掉，这才是「不筛」的正确表达。
    */
   function toQuery() {
+    const keyword = filters.value.keyword || ''
+    // 多人表达式（`luwen + steven`）走 personQuery：后端按「组间 AND（合影）、
+    // 组内 OR」筛，并负责把姓名/拼音解析成 personCode。
+    // ⚠️ 此时 keyword 必须传 undefined：后端 keyword 是路径/地点/机型的 LIKE，
+    //    把 `luwen + steven` 再传一遍只会要求路径里同时出现这两个词（恒 0）。
+    const multiPerson = hasPersonQuery(keyword)
     return {
       page: page.value,
       size: size.value,
-      keyword: filters.value.keyword || undefined,
+      keyword: multiPerson ? undefined : (keyword || undefined),
+      personQuery: multiPerson ? normalizePersonQuery(keyword) : undefined,
       personCode: filters.value.personCode || undefined,
       placeName: filters.value.placeName || undefined,
       shotYearFrom: filters.value.shotYearFrom || undefined,

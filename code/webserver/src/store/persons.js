@@ -12,6 +12,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { getPerson, getPersonTimeline, listPersonFaces, listPersons } from '@/api/browse'
+import { hasPersonQuery, normalizePersonQuery } from '@/utils/personQuery'
 import {
   createFamily as createFamilyApi,
   listFamilies,
@@ -186,10 +187,16 @@ export const usePersonsStore = defineStore('persons', () => {
   const libraryEmpty = computed(() => total.value === 0 && !hasFilter.value)
 
   function toQuery() {
+    const keyword = filters.value.keyword || ''
+    // 多人表达式走 personQuery：人物库按 OR 列出匹配任一人名的人
+    // （单人档案不可能同时叫两个名字，AND 在这里恒为空）。
+    // 单人输入仍原样走 keyword，行为不变。
+    const multiPerson = hasPersonQuery(keyword)
     return {
       page: page.value,
       size: size.value,
-      keyword: filters.value.keyword || undefined,
+      keyword: multiPerson ? undefined : (keyword || undefined),
+      personQuery: multiPerson ? normalizePersonQuery(keyword) : undefined,
       category: filters.value.category || undefined,
       familyGroupCode: filters.value.familyGroupCode || undefined,
       // 勾了「显示已停用」才放开 delFlag，否则后端默认仍会带出停用的人
