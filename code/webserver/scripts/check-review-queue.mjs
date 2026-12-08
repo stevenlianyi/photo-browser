@@ -12,10 +12,11 @@
  *
  * 要守住的性质：
  *     ① 确认/忽略一次 = 1 次写请求，**0 次读**（本地前进）；
- *     ② 跳过 = 0 次请求，且**跨会话保留**（localStorage）；
- *     ③ 补页用**游标**（afterQuality/afterRecID），不再靠"排除手里已有的"——
- *        后者有 500 条上限，跳过多了就开始重复；
- *     ④ 「剩余」与「总数」是两个数：跳过之后剩余要减少，总数不动。
+ *     ② 跳过 = 0 次请求，只推进本机断点（**不再累积 faceCode 列表**）；
+ *     ③ 补页 / 刷新续看都用**游标**（afterQuality/afterRecID），与跳过多少条无关 ——
+ *        旧实现把跳过集塞进 GET query，被 16KB 请求头卡在 300 条，超了就重复；
+ *     ④ 「剩余」与「总数」是两个数：跳过之后剩余要减少，总数不动；
+ *     ⑤ 刷新后从断点续看；一轮走完可「开始下一轮」，只处理跳过的那些。
  *
  * 怎么跑：`npm run check:review`
  *   store 里用了 `@/api/*` 别名，Node 直接 import 不了，所以先用 vite 以
@@ -23,14 +24,13 @@
  *
  * 打桩方式：`@/api/request` 是 axios 实例的**单例模块对象**，直接把 get/put/post
  *   替换成记录函数即可 —— 不用引入测试框架，也不会碰真实网络。
- *   服务端用"质量分递减、recID 递增"的假队列，足以复现游标与排除集的行为。
+ *   服务端用"质量分递减、recID 递增"的假队列，足以复现游标与轮次的行为。
  */
 import { createPinia, setActivePinia } from 'pinia'
 import request from '../src/api/request.js'
 import { useReviewStore } from '../src/store/review.js'
 
-const DEFERRED_KEY = 'pb.review.deferred.v1'
-const DEFERRED_MAX = 300
+const ROUND_KEY = 'pb.review.round.v2'
 
 let failed = 0
 function check(name, got, want) {
@@ -70,28 +70,26 @@ request.get = async (url, config = {}) => {
   if (url !== '/review/pending') return { ok: true }
 
   const size = Number(params.size) || 20
-  const exclude = new Set(String(params.excludeFaceCodes || '').split(',').filter(Boolean))
   // 游标语义：严格排在 (quality DESC, recID ASC) 之后
   const afterRecID = params.afterRecID === undefined ? null : Number(params.afterRecID)
   const afterQuality = params.afterQuality === undefined ? null : Number(params.afterQuality)
   const rows = pendingRows().filter((row) => {
-    if (exclude.has(row.faceCode)) return false
     if (afterRecID === null) return true
     if (row.quality < afterQuality) return true
     return row.quality === afterQuality && row.recID > afterRecID
   })
   const page = rows.slice(0, size)
-  const skipped = String(params.skippedFaceCodes || '').split(',').filter(Boolean)
-  const stillPending = new Set(pendingRows().map((row) => row.faceCode))
-  const excludedPending = skipped.filter((code) => stillPending.has(code)).length
   const tail = page[page.length - 1]
   return {
     ok: true,
-    items: page.map((row) => ({ faceCode: row.faceCode, photoCode: row.photoCode, topCandidates: [] })),
+    // recID / quality 必须带出去：前端要把 (quality, recID) 存成本机断点
+    items: page.map((row) => ({
+      faceCode: row.faceCode, photoCode: row.photoCode,
+      quality: row.quality, recID: row.recID, topCandidates: [],
+    })),
     total: pendingRows().length,
-    skippedCount: skipped.length,
-    excludedPending,
-    remaining: Math.max(0, pendingRows().length - excludedPending),
+    // 真接口口径：**请求游标之后**还剩多少条（queue.countPendingAfter）
+    remaining: rows.length,
     exhausted: rows.length <= size,
     scanCapped: false,
     nextQuality: tail ? tail.quality : null,
@@ -127,11 +125,14 @@ async function main() {
   check('首屏 20 条', review.pendingItems.length, 20)
   check('首屏从队首取（不带游标）',
     Object.prototype.hasOwnProperty.call(calls[0].params, 'afterRecID'), false)
-  check('没有跳过集时不带 excludeFaceCodes',
+  check('不再发送 excludeFaceCodes（URL 长度上限的根源）',
     Object.prototype.hasOwnProperty.call(calls[0].params, 'excludeFaceCodes'), false)
+  check('不再发送 skippedFaceCodes（剩余改由游标数）',
+    Object.prototype.hasOwnProperty.call(calls[0].params, 'skippedFaceCodes'), false)
   check('没有跳过时剩余 == 总数', review.remaining, review.pendingTotal)
 
   // ---- ② 连点 10 次确认：10 次 PUT，**0 次 GET** ----
+  const totalBeforeConfirm = review.pendingTotal
   const before = calls.length
   for (let i = 0; i < 10; i += 1) {
     await review.confirmCandidate({ personCode: 'P_x', displayName: 'X' })
@@ -141,30 +142,30 @@ async function main() {
   check('10 次确认 = 0 次 GET（缓冲还够，不补页）',
     afterTen.filter((c) => c.method === 'GET').length, 0)
   check('本地缓冲已摘掉 10 条', review.pendingItems.length, 10)
+  check('剩余跟着减 10', review.remaining, totalBeforeConfirm - 10)
 
-  // ---- ③ 跳过 3 次：0 次请求，但"剩余"要减少、"总数"不动 ----
+  // ---- ③ 跳过 3 次：0 次请求，但"剩余"要减少、"总数"不动、断点要落本机 ----
   const totalBeforeSkip = review.pendingTotal
   const remainingBeforeSkip = review.remaining
   const beforeSkip = calls.length
   for (let i = 0; i < 3; i += 1) await review.skip()
   check('跳过 3 次 = 0 次请求', calls.length - beforeSkip, 0)
-  check('跳过集记住 3 条', review.deferredCodes.length, 3)
+  check('本轮跳过数 = 3', review.roundSkipped, 3)
   check('总数不动（跳过的脸仍在待确认里）', review.pendingTotal, totalBeforeSkip)
   check('剩余跟着减（跳过的不用再处理）', review.remaining, remainingBeforeSkip - 3)
-  check('跳过已写入本机存储',
-    JSON.parse(memory.get(DEFERRED_KEY) || '[]').length, 3)
+  check('断点写进本机（不是 faceCode 列表）',
+    Number.isInteger(JSON.parse(memory.get(ROUND_KEY) || '{}').after?.recID), true)
 
-  // ---- ④ 缓冲见底补页：带游标，**不带** excludeFaceCodes ----
+  // ---- ④ 缓冲见底补页：带游标，且**不再上报任何列表** ----
   //      缓冲 10 条 -> 再跳 5 条到低水位 -> 触发 1 次补页
   for (let i = 0; i < 5; i += 1) await review.skip()
   const prefetch = lastPendingCall()
   check('补页带游标 afterRecID', typeof prefetch?.params?.afterRecID, 'number')
   check('补页带游标 afterQuality', typeof prefetch?.params?.afterQuality, 'number')
-  check('补页不再靠"排除手里已有的"',
+  check('补页不带 excludeFaceCodes',
     Object.prototype.hasOwnProperty.call(prefetch?.params || {}, 'excludeFaceCodes'), false)
-  check('补页仍上报跳过集（用于算剩余）',
-    String(prefetch?.params?.skippedFaceCodes || '').split(',').filter(Boolean).length >= 3,
-    true)
+  check('补页不带 skippedFaceCodes',
+    Object.prototype.hasOwnProperty.call(prefetch?.params || {}, 'skippedFaceCodes'), false)
 
   // ---- ⑤ 忽略 = 1 次写 + 0 次读，且带 withCentroid=0 ----
   const beforeIgnore = calls.length
@@ -174,24 +175,39 @@ async function main() {
   check('忽略 = 0 次 GET', ignoreCalls.filter((c) => c.method === 'GET').length, 0)
   check('忽略不带质心明细（withCentroid=0）', ignoreCalls[0].params.withCentroid, 0)
 
-  // ---- ⑥ 跨会话：新开 store（= 刷新）跳过记录还在，且队首取页会排除它们 ----
-  const skipped = [...review.deferredCodes]
+  // ---- ⑥ 刷新：断点还在，且**从断点续取**（不再靠排除集） ----
+  const savedAfter = JSON.parse(memory.get(ROUND_KEY) || '{}').after
   setActivePinia(createPinia())
   const afterReload = useReviewStore()
-  check('刷新后跳过记录仍在', afterReload.deferredCodes.length, skipped.length)
+  check('刷新后断点仍在', Number.isInteger(savedAfter?.recID), true)
   const beforeReload = calls.length
   await afterReload.fetchPending({ reset: true })
   const reloadCall = calls[beforeReload]
-  check('刷新后队首取页带上了跳过集',
-    String(reloadCall.params.excludeFaceCodes || '').split(',').length, skipped.length)
+  check('刷新后续看带的是断点游标', Number(reloadCall.params.afterRecID),
+    Number(savedAfter.recID))
+  check('刷新后仍不发排除集',
+    Object.prototype.hasOwnProperty.call(reloadCall.params, 'excludeFaceCodes'), false)
+  // 断点之后的第一条：既不能重复已处理的，也不能漏掉没处理的
+  check('刷新后第一条紧接断点之后（不重不漏）',
+    Number(afterReload.pendingItems[0]?.recID), Number(savedAfter.recID) + 1)
 
-  // ---- ⑦ 「重新显示已跳过的 N 条」清内存 + 清本机存储 ----
-  await afterReload.showDeferred()
-  check('重看之后跳过集清空', afterReload.deferredCodes.length, 0)
-  check('本机存储也清空', JSON.parse(memory.get(DEFERRED_KEY) || '[]').length, 0)
+  // ---- ⑦ 「从头再看一遍」：清断点，轮次不变 ----
+  await afterReload.startOver()
+  const overCall = lastPendingCall()
+  check('从头再看：不带游标',
+    Object.prototype.hasOwnProperty.call(overCall.params, 'afterRecID'), false)
+  check('从头再看：本轮跳过清零', afterReload.roundSkipped, 0)
+  check('从头再看：轮次不变', afterReload.roundNo, 1)
 
-  // ---- ⑧ 长跑（这是本次真正修的 bug）：连跳 400 次，缓冲里不许出现重复 ----
-  //      旧实现到 ~500 条跳过时会开始重复，用户表现为"一直在那 20 张里循环"。
+  // ---- ⑧ 「开始下一轮」：轮次 +1、断点清空 ----
+  //      本轮跳过的脸仍在队列里，清空断点从队首取 = 只看它们（不需要任何列表）。
+  await afterReload.startNextRound()
+  check('开始第 2 轮：轮次 +1', afterReload.roundNo, 2)
+  check('开始第 2 轮：断点清空', JSON.parse(memory.get(ROUND_KEY) || '{}').after, null)
+
+  // ---- ⑨ 长跑（这是本次真正修的 bug）：连跳 400 次，缓冲里不许出现重复 ----
+  //      旧实现被 300 条上限卡住，超了就开始重复，用户表现为"一直在那 20 张里循环"。
+  setActivePinia(createPinia())
   const longRun = useReviewStore()
   await longRun.fetchPending({ reset: true })
   let duplicated = 0
@@ -207,7 +223,7 @@ async function main() {
   }
   check('连跳 400 次：缓冲里没有重复的脸', duplicated, 0)
   check('连跳 400 次：缓冲没被跑空（队列还有的是）', emptyAt, -1)
-  check('跳过集按上限截断（不无限增长）', longRun.deferredCodes.length, DEFERRED_MAX)
+  check('连跳 400 次：跳过数如实记到 400（**没有容量截断**）', longRun.roundSkipped, 400)
   check('补页请求数量与缓冲/低水位匹配（不是一次点击一页）',
     countOf('GET', '/review/pending') < 60, true)
 

@@ -57,7 +57,7 @@ from engine.match import bucket as bucket                        # noqa: E402
 from engine.match import centroid as centroid                     # noqa: E402
 from engine.match import matcher as matcher                       # noqa: E402
 
-_VERSION = "20261101"
+_VERSION = "20261108"
 
 _LOG = misc.setLogNew("reviewQueue", "reviewqueue.log")
 
@@ -460,6 +460,49 @@ def _chunks(items: list, size: int):
         yield items[start:start + size]
 
 
+def _afterFilter(field: str, after) -> tuple:
+    """(SQL 片段, 绑定值)：只要**严格排在 after 之后**的行。
+
+    ⚠️ 必须 NULL 安全：`quality` 可空，而 SQLite 里 NULL 比任何数值都小，
+       DESC 排序时排在**最后**。只写 `quality < %s` 会把这批行整段漏掉
+       （不报错，表现为"队列莫名少了几条"）。
+    ⚠️ 这是「断点 / 续取」的**唯一出处**：取一页（_pendingRecIds）与算剩余
+       （countPendingAfter）必须用同一句话，否则进度条会与队列错位 ——
+       而那种错不报错，只会让「剩余 N 条」永远差几条。
+    """
+    cursorValue, cursorRecId = after[0], int(after[1])
+    frag = (" AND ((" + field + " IS NOT NULL AND " + field + " < %s)"
+            " OR (" + field + " IS NULL AND %s IS NOT NULL)"
+            " OR (" + field + " = %s AND recID > %s)"
+            " OR (" + field + " IS NULL AND %s IS NULL AND recID > %s))")
+    return frag, [cursorValue, cursorValue, cursorValue, cursorRecId,
+                  cursorValue, cursorRecId]
+
+
+def countPendingAfter(after) -> int:
+    """待确认集合里**严格排在游标之后**的条数 = 前端进度条上的「剩余」。
+
+    为什么剩余要按游标数，而不是「总数 - 跳过数」
+    --------------------------------------------
+      跳过改成「本轮先放一放」后，跳过的脸**仍在队列里**，只是排在断点之前。
+      「总数 - 跳过数」要求前端把整份跳过集报上来，而那份集合曾经因为塞在
+      GET query 里被 URL 长度卡在 300 条（超了就 FIFO 丢弃 → 又看到重复的脸，
+      正是本次要修的病）。按游标数只要一个 (quality, recID)：与跳过多少条无关，
+      也不会被截断。
+
+    口径与 pendingWindow 完全相同（同一句 WHERE_PENDING + 同一段游标条件），
+    走 idx_pb_face_isStranger_delFlag_quality 的范围扫描，2 万行毫秒级。
+    """
+    if not after:
+        return countPending()
+    field = str(basicSettings.QUEUE_ORDER_BY)
+    if field not in sqliteCommon.ORDER_FIELDS.get("pb_face", ()):
+        return countPending()
+    frag, extra = _afterFilter(field, after)
+    sql = "SELECT COUNT(*) AS rowNum FROM pb_face WHERE " + WHERE_PENDING + frag
+    return int(query.selectValue(sql, tuple([0, comGD.DEL_FLAG_NO] + list(extra))) or 0)
+
+
 def _pendingRecIds(pageRows: int, offset: int = 0, orderBy: str = None,
                    descFlag: bool = False, photoCode: str = "",
                    after: tuple = None) -> list:
@@ -506,16 +549,9 @@ def _pendingRecIds(pageRows: int, offset: int = 0, orderBy: str = None,
         where += " AND photoCode = %s"
         values.append(str(photoCode))
     if after is not None:
-        # ⚠️ 必须 NULL 安全：`quality` 可空，而 SQLite 里 NULL 比任何数值都小，
-        #    DESC 排序时排在**最后**。只写 `quality < %s` 会把这批行整段漏掉
-        #    （不报错，表现为"队列莫名少了几条"）。
-        where += (" AND ((" + field + " IS NOT NULL AND " + field + " < %s)"
-                  " OR (" + field + " IS NULL AND %s IS NOT NULL)"
-                  " OR (" + field + " = %s AND recID > %s)"
-                  " OR (" + field + " IS NULL AND %s IS NULL AND recID > %s))")
-        cursorValue, cursorRecId = after[0], int(after[1])
-        values += [cursorValue, cursorValue, cursorValue, cursorRecId,
-                   cursorValue, cursorRecId]
+        frag, extra = _afterFilter(field, after)
+        where += frag
+        values += extra
     # ⚠️ 并列值必须有**写死的**兜底顺序（recID ASC）。
     #    不写的话，兜底顺序就成了"优化器/扫描方向说了算"：
     #    同一批 quality 相同的脸，走覆盖索引反向扫描是 recID DESC，
@@ -582,6 +618,11 @@ def _entryOf(row: dict, result, cards: dict) -> dict:
     return {
         "faceCode": str(row.get("faceCode") or ""),
         "photoCode": str(row.get("photoCode") or ""),
+        # recID 一起带出去：前端要把「断点」持久化成本机的 (quality, recID)，
+        # 刷新后从这个位置续看（见 store/review.js 的 round 状态）。
+        # 少这个字段，前端就只能拿"这一页的最后一条"当断点，
+        # 刷新时会把手里还没处理的那几条**整段跳过去**。
+        "recID": int(row.get("recID") or 0),
         "shotBucket": str(row.get("shotBucket") or "") or None,
         "detScore": (round(float(row["detScore"]), 4)
                      if row.get("detScore") is not None else None),

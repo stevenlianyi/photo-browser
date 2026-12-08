@@ -61,7 +61,7 @@ from processor.review import queue as reviewQueue                 # noqa: E402
 
 from fastapi import APIRouter, Query                              # noqa: E402
 
-_VERSION = "20261013"
+_VERSION = "20261108"
 
 _LOG = misc.setLogNew("apiReview", "apireview.log")
 
@@ -182,17 +182,21 @@ def getPending(page: int = Query(default=1, ge=1),
       而队列是工单列表、处理完会离队，所以这个代价是可以接受的。
       确实需要全局有序时传 `sortFirst=1`。
 
-    excludeFaceCodes / exhausted（R17b：一次点击只发一个请求）
+    跳过 / 断点 / exhausted（R17b 之后又一次改版）
     ---------------------------------------------------------
-      旧链路：前端点「跳过」只记在本地 -> 取页时把跳过的重排到末尾 ->
-      末尾还是被跳过时就**串行再拉一页**，一路拉下去（实测一次点击 11 页）。
-      现在把跳过集发给服务端，由服务端在扫描时排除，一次就能取到 20 条干净的。
+      前端点「跳过」= **本轮先放一放**：本地摘掉当前条、把断点推进到该条，
+      **零请求**；断点 (quality, recID) 存在本机，刷新后从这儿续看。
+      因此 `excludeFaceCodes` / `skippedFaceCodes` **已不是主路径**，
+      只为 CLI 与旧调用保留（语义一字未改，见 test_api_review.py 的 R17b 用例）。
 
-      由此带来的**契约变化**（前端必须照做）：`hasMore` 仍按 total 算
-      （别的接口共用 dto.pageBody，语义不动），但"还有没有下一页"要看
-      **`exhausted`** —— 有排除集时 `items.length < total` 永远成立，
-      拿它判断会无限翻页。`scanCapped=true` 表示撞到扫描上限先停，
-      下次（用户又处理掉几条之后）可以再来一次。
+      `afterQuality/afterRecID` 才是现在的核心参数：带它时
+        · 取页只返回**严格排在它之后**的行（NULL 安全，见 queue._afterFilter）；
+        · `remaining` = `countPendingAfter(游标)`，与跳过多少条无关，
+          所以跳过的脸再多也不会失真、更不会被排除集上限截断。
+
+      "还有没有下一页"要看 **`exhausted`**：`items.length < total` 在带排除集时
+      永远成立，拿它判断会无限翻页。`scanCapped=true` 表示撞到扫描上限先停，
+      游标已推进，下次可以再来一次。
     """
     p, s = dto.clampPage(page, size, defaultSize=20)
     at = dto.offsetOf(p, s)
@@ -245,6 +249,14 @@ def getPending(page: int = Query(default=1, ge=1),
     #    前端把手里的缓冲也一并发过来排除（否则会重复取到同一条脸），
     #    但那些脸还没被处理，从"还要处理多少条"里扣掉就成了提前报喜。
     excludedPending = reviewQueue.countExcludedPending(skipped)
+    # 「剩余」有两条口径，**不要混用**：
+    #   · 带游标（前端主路径）：= 严格排在游标之后的待确认条数。
+    #     它只依赖一个 (quality, recID)，与「跳过了多少条」无关 ——
+    #     所以跳过的脸再多也不会失真，更不会被排除集上限截断
+    #     （曾经就是因为把整份跳过集塞进 GET query，才被 URL 长度卡在 300 条）。
+    #   · 不带游标（CLI / 旧调用）：沿用「总数 - 跳过里仍待确认的条数」。
+    remaining = (reviewQueue.countPendingAfter(after) if after is not None
+                 else max(0, int(total) - int(excludedPending)))
     # 续取游标（成对回给前端，下次原样带回）：前端只靠它翻页，
     # 不再靠"排除手里已有的脸"——那条路会随跳过数量撞上 500 条上限而开始重复。
     nextAfter = window.get("after")
@@ -253,7 +265,7 @@ def getPending(page: int = Query(default=1, ge=1),
                 excludeCount=int(window.get("excludeCount") or len(excluded)),
                 skippedCount=len(skipped),
                 excludedPending=int(excludedPending),
-                remaining=max(0, int(total) - int(excludedPending)),
+                remaining=int(remaining),
                 scanned=int(window.get("scanned") or 0),
                 nextQuality=(None if not nextAfter else nextAfter[0]),
                 nextRecID=(None if not nextAfter else int(nextAfter[1])))

@@ -15,24 +15,15 @@ import request from './request'
 /**
  * 待确认队列（含 Top-5 候选，按相似度降序）。
  *
- * 两个"不要返回"的参数都是 faceCode 列表，这里统一转成逗号串
- * （axios 会把数组序列化成 `a[]=1&a[]=2`，FastAPI 那侧收不到）：
- *   · `excludeFaceCodes`  —— 别返回这些脸（跳过的 + 手里已有的）；
- *   · `skippedFaceCodes`  —— 其中真正算"跳过"的，服务端用它算 `remaining`。
- * 响应里的 `exhausted` 才是"还有没有下一页"的判据（见 store/review.js）。
+ * 分页靠游标 `afterQuality / afterRecID`：带它时服务端只返回**严格排在它之后**
+ * 的行，`remaining` 也按游标数 —— 与「本轮跳过了多少条」无关（见 store/review.js）。
+ * 响应里的 `exhausted` 才是"还有没有下一页"的判据。
+ *
+ * ⚠️ 不要再往这里加 `excludeFaceCodes`：那是一份 faceCode 列表，塞进 GET query
+ *    会撞 16KB 请求头上限（旧实现因此被卡在 300 条，超了就开始重复）。
  */
-const CODE_LIST_PARAMS = ['excludeFaceCodes', 'skippedFaceCodes']
-
 export function getPending(params = {}) {
-  const query = { ...params }
-  for (const key of CODE_LIST_PARAMS) {
-    if (Array.isArray(query[key])) {
-      query[key] = query[key].filter(Boolean).join(',')
-    }
-    // 空串会被后端当作"空集合"，这里干脆不发，省一个参数
-    if (!query[key]) delete query[key]
-  }
-  return request.get('/review/pending', { params: query })
+  return request.get('/review/pending', { params })
 }
 
 /** 「我不同意」列表：按照片分组，支持整张否决 */

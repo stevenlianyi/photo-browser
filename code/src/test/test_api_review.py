@@ -793,6 +793,54 @@ def test_pendingCursorWalksWholeQueueWithoutRepeat(api_env):
                                                   params={"size": 3}).json()["items"]]
 
 
+def test_pendingCursorRemainingCountsDownToZero(api_env):
+    """带游标时 `remaining` = **游标之后**还剩多少条（与「跳过了多少条」无关）。
+
+    ⚠️ 这是「跳过不再上报整份跳过集」之后的新口径：跳过的脸**仍在队列里**，
+       只是排在断点之前。旧口径 `total - 跳过数` 要求前端把 faceCode 列表
+       塞进 GET query，于是被 URL 长度卡在 300 条 —— 超了就 FIFO 丢弃、
+       又开始重复，这正是本次要修的病。
+
+    守门点：进度条必须能真的走到 0。差一条的进度不会报错，只会让用户
+    觉得"永远点不完"或"提前报喜"。
+    """
+    client = api_env["client"]
+    total = client.get("/api/review/pending", params={"size": 100}).json()["total"]
+    assert total == 10
+
+    params = {"size": 3}
+    seen = 0
+    for _ in range(20):                      # 防死循环（用例库只有 10 张脸）
+        body = client.get("/api/review/pending", params=params).json()
+        # 请求游标之前已经过了 seen 条，所以 remaining 应当是 total - seen
+        assert body["remaining"] == total - seen, body
+        # 每条都带 recID —— 前端要把 (quality, recID) 存成本机断点
+        assert all(int(one["recID"]) > 0 for one in body["items"])
+        assert all(one.get("quality") is not None for one in body["items"])
+        seen += len(body["items"])
+        if body["nextRecID"] is None or body["exhausted"]:
+            break
+        params = {"size": 3,
+                  "afterQuality": body["nextQuality"],
+                  "afterRecID": body["nextRecID"]}
+
+    assert seen == total                      # 一路翻到底，不重不漏
+
+
+def test_countPendingAfterMatchesWindow(api_env):
+    """`countPendingAfter` 与取页窗口用**同一段游标条件**（差一条就是分页错位）。"""
+    from processor.review import queue as reviewQueue
+
+    assert reviewQueue.countPendingAfter(None) == reviewQueue.countPending() == 10
+
+    window = reviewQueue.pendingWindow(limit=3)
+    tail = window["after"]
+    assert tail is not None
+    assert reviewQueue.countPendingAfter(tail) == 7      # 这 3 条之后还剩 7 条
+    # 计数不会随调用次数变化（纯只读、无副作用）
+    assert reviewQueue.countPendingAfter(tail) == 7
+
+
 def test_personCardsCacheInvalidatedByRename(api_env):
     """改名后人物卡**立刻**反映新名字（缓存要成对失效，不能等 TTL）。
 

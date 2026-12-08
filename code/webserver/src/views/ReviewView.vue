@@ -151,19 +151,23 @@ const rotateInnerStyle = computed(() => {
 })
 
 /**
- * 进度：「剩余 N · 共 M 条 · 已跳过 K 条」。
+ * 进度：「剩余 N 条 · 共 M 条待确认 · 第 R 轮 · 本轮跳过 K 条」。
  *
- * 三个数口径不同（都由服务端算，前端别自己减）：
- *   · 剩余 N  = 还要你处理的（不含跳过）—— 它必须能点到 0；
- *   · 共 M    = 队列总数（含跳过），与侧栏「待确认」角标同一个数；
- *   · 已跳过 K = 跳过里**此刻仍然待确认**的条数（历史跳过若已被别处处理，不计入）。
+ * 四个数口径不同：
+ *   · 剩余 N  = 断点之后还剩多少条（含手里还没处理的那几条）—— 它必须能点到 0；
+ *   · 共 M    = 队列总数（含本轮跳过的），与侧栏「待确认」角标同一个数；
+ *   · 第 R 轮 = 第几次遍历（第 2 轮起 = 只看上一轮跳过的那些）；
+ *   · 跳过 K  = **本轮**已跳过的条数（不保存具体是哪些，见 store 的 round 状态）。
  * 以前"剩余"直接等于总数，跳过的脸被算成"还要处理"，于是进度条永远点不完。
  */
 const progressText = computed(() => {
-  const base = `剩余 ${formatCount(review.remaining)} 条 · 共 ${formatCount(review.pendingTotal)} 条待确认`
-  return review.deferredPending
-    ? `${base} · 已跳过 ${formatCount(review.deferredPending)} 条（排到最后）`
-    : base
+  const parts = [
+    `剩余 ${formatCount(review.remaining)} 条`,
+    `共 ${formatCount(review.pendingTotal)} 条待确认`,
+  ]
+  if (review.roundNo > 1) parts.push(`第 ${review.roundNo} 轮`)
+  if (review.roundSkipped) parts.push(`本轮跳过 ${formatCount(review.roundSkipped)} 条`)
+  return parts.join(' · ')
 })
 
 // ============================================================
@@ -684,7 +688,7 @@ watch(activeTab, (tab) => {
       <div class="flex items-center gap-2">
         <el-button
           :disabled="!current"
-          title="跳过这张 = 把它排到待确认队列的最后，不会马上又问你一次"
+          title="跳过这张 = 本轮先放一放（本轮不再出现，整轮走完后再集中处理）"
           @click="onSkip"
         >
           跳过这张
@@ -708,20 +712,34 @@ watch(activeTab, (tab) => {
         </template>
 
         <div v-if="!current && !review.pendingLoading" class="py-10 text-center">
-          <p class="text-body text-ink-weak">
-            待确认队列已清空 —— 所有未归属的人脸都已被人工确认或标记为陌生人。
-          </p>
-          <template v-if="review.deferredCount">
-            <p class="pb-hint mt-2">
-              另有 <b class="tabular-nums">{{
-                formatCount(review.deferredPending || review.deferredCount)
-              }}</b>
-              条是你<b>跳过</b>的，已按「排到最后」放在队列末尾。
+          <!-- 本轮走完、本轮有跳过：队列里剩下的**恰好**就是这些跳过的脸 -->
+          <template v-if="review.pendingExhausted && review.roundSkipped">
+            <p class="text-body text-ink-weak">
+              第 {{ review.roundNo }} 轮走完了 —— 还剩
+              <b class="tabular-nums">{{ formatCount(review.pendingTotal) }}</b>
+              条，都是这一轮你<b>跳过</b>的。
             </p>
-            <el-button size="small" class="mt-3" @click="review.showDeferred()">
-              重新显示已跳过的 {{ formatCount(review.deferredCount) }} 条
+            <p class="pb-hint mt-2">
+              这些多半是难认的脸。认不出就<b>标记为陌生人</b>（永久排除），
+              比反复跳过更快 —— 下一轮里仍然可以逐条确认或忽略。
+            </p>
+            <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
+              <el-button type="primary" size="small" @click="review.startNextRound()">
+                开始第 {{ review.roundNo + 1 }} 轮（{{ formatCount(review.pendingTotal) }} 条）
+              </el-button>
+              <el-button size="small" @click="review.startOver()">从头再看一遍</el-button>
+            </div>
+          </template>
+          <template v-else-if="review.pendingExhausted">
+            <p class="text-body text-ink-weak">
+              待确认队列已清空 —— 所有未归属的人脸都已被人工确认或标记为陌生人。
+            </p>
+            <el-button size="small" class="mt-3" @click="review.startOver()">
+              从头再看一遍
             </el-button>
           </template>
+          <!-- 既没到队尾又没有当前条：正在补页（静默补页不置 pendingLoading） -->
+          <p v-else class="text-body text-ink-weak">正在取下一批…</p>
         </div>
 
         <div v-else class="grid grid-cols-1 gap-6 pt-2 md:grid-cols-[340px_minmax(0,1fr)]">
@@ -907,7 +925,7 @@ watch(activeTab, (tab) => {
           <kbd class="rounded border border-line px-1">2</kbd> /
           <kbd class="rounded border border-line px-1">3</kbd>
           选择候选 · <kbd class="rounded border border-line px-1">N</kbd> 新建人物 ·
-          <kbd class="rounded border border-line px-1">S</kbd> 跳过（排到队列最后） ·
+          <kbd class="rounded border border-line px-1">S</kbd> 跳过（本轮先放一放） ·
           <kbd class="rounded border border-line px-1">I</kbd> 忽略
           <span class="w-full">
             输入框里打字时快捷键自动让位；任何确认浮层打开时也不响应。

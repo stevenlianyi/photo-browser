@@ -46,48 +46,97 @@ const PENDING_PAGE_SIZE = 20
 const PENDING_LOW_WATER = 5
 
 /**
- * 「已跳过」的持久化位置与容量。
- * -------------------------------
- * 跳过**不写库**（永久排除是「陌生人」），但用户的意思通常是"这一轮先放一放"，
- * 关掉页面再回来不该又被同一批脸挡住 —— 所以存 localStorage，跨会话保留。
+ * 本轮的**断点**（跨会话，存本机）。
+ * ---------------------------------
+ * 跳过 = 「本轮先放一放」：这一轮不再出现，整轮走完后单独一轮集中处理。
+ * 因此不需要保存任何 faceCode 列表 —— 只保存**最后一条已处理项的排序键**
+ * `(quality, recID)`。队列本身就是按这个键全序的（见 queue._pendingRecIds）。
  *
- * ⚠️ 上限 500 是与服务端 `excludeFaceCodes` 的上限**对齐**的：
- *    超了服务端会静默截断，那"最老的跳过"就会悄悄失效（最先放回去）。
- *    与其让它被动失效，不如本地就按 FIFO 截断 —— 行为可预期、可解释。
- * ⚠️ 键名带 `.v1`：结构将来若要变（比如加过期时间），换键名等于自然作废旧数据，
- *    不会读到半新半旧的结构。
- * ⚠️ 另一个上限约束来自 **URL 长度**：跳过集是放在 GET query 里的
- *    （faceCode 32 字符 + 逗号 = 33 字节/条）。500 条 ≈ 16.5KB，已经踩到
- *    h11 默认的 16KB 请求头上限（超了直接 431/断连，前端只看到"补页失败"）。
- *    所以本地只留 **300** 条（≈10KB），留足余量。
+ * ⚠️ 为什么不存「跳过集」了（这是本次改版的核心）
+ *    旧实现把跳过的 faceCode 拼进 GET query 的 `excludeFaceCodes`，
+ *    于是被 URL 长度卡死在 **300 条**（h11 请求头 16KB）。超了就 FIFO 丢弃，
+ *    被丢弃的脸在下一次从队首取页时又回来 —— 用户看到的就是「翻几十页都在
+ *    重复」。游标只有两个数字，与跳过多少条完全无关，不存在容量退化。
+ *
+ * ⚠️ 断点必须是「**用户已处理的那一条**」，不能是「这一页的最后一条」：
+ *    后者会把手里还没看过的那几条整段跳过去（它们仍在队列里，却再也不出现）。
+ *    所以 dropLocal() 摘条目时只把断点推进到「所有更靠前的条目都已处理」的位置
+ *    （见 advanceRoundCursor：界面顺序 ≠ 队列顺序，不能简单取最靠后那条）。
+ *
+ * ⚠️ 键名带 `.v2`：旧键 `pb.review.deferred.v1` 是一份 faceCode 列表，
+ *    结构完全不同 —— 换键名等于自然作废，不会读到半新半旧的数据。
  */
-const DEFERRED_STORAGE_KEY = 'pb.review.deferred.v1'
-const DEFERRED_MAX = 300
+const ROUND_STORAGE_KEY = 'pb.review.round.v2'
+
+/** 空轮次：第 1 轮、无断点、还没跳过 */
+function emptyRound() {
+  return { round: 1, after: null, skipped: 0 }
+}
+
+/**
+ * 校验并归一化一条断点。坏数据一律当「没有断点」（从头开始）——
+ * 断点失效最多"多问一次"，不该让页面起不来。
+ */
+function normalizeAfter(value) {
+  if (!value || typeof value !== 'object') return null
+  const recID = Number(value.recID)
+  if (!Number.isInteger(recID) || recID <= 0) return null
+  const quality = Number(value.quality)
+  // quality 是队列的分页键（正式库全非空）。空值没法表达成 query 参数，
+  // 存下来也发不出去 —— 索性当没有；这类脸本来就排在队尾，属极端边角。
+  if (!Number.isFinite(quality)) return null
+  return { quality, recID }
+}
 
 /** localStorage 在 Node（校验脚本）/ 隐私模式下可能不存在或抛异常，全部兜住 */
-function readDeferredCodes() {
+function readRoundState() {
   try {
-    if (typeof localStorage === 'undefined') return []
-    const raw = localStorage.getItem(DEFERRED_STORAGE_KEY)
-    if (!raw) return []
+    if (typeof localStorage === 'undefined') return emptyRound()
+    // 旧版的跳过集（300 条 faceCode ≈ 10KB）已经没有任何消费者，顺手清掉：
+    // 既省空间，也免得后来人以为它还在生效。
+    try {
+      localStorage.removeItem('pb.review.deferred.v1')
+    } catch (e) { /* 隐私模式下删不掉也无所谓 */ }
+    const raw = localStorage.getItem(ROUND_STORAGE_KEY)
+    if (!raw) return emptyRound()
     const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter((one) => typeof one === 'string' && one).slice(-DEFERRED_MAX)
+    if (!parsed || typeof parsed !== 'object') return emptyRound()
+    const round = Math.floor(Number(parsed.round))
+    const skipped = Math.floor(Number(parsed.skipped))
+    return {
+      round: Number.isFinite(round) && round >= 1 ? round : 1,
+      skipped: Number.isFinite(skipped) && skipped >= 0 ? skipped : 0,
+      after: normalizeAfter(parsed.after),
+    }
   } catch (e) {
-    // 存的东西坏了就当没有：跳过集失效最多"多问一次"，不该让页面起不来
-    console.warn('[review] 读取本机跳过记录失败，按空处理：', e?.message || e)
-    return []
+    console.warn('[review] 读取本机断点失败，按「从头开始」处理：', e?.message || e)
+    return emptyRound()
   }
 }
 
-function writeDeferredCodes(codes) {
+function writeRoundState(state) {
   try {
     if (typeof localStorage === 'undefined') return
-    localStorage.setItem(DEFERRED_STORAGE_KEY, JSON.stringify((codes || []).slice(-DEFERRED_MAX)))
+    localStorage.setItem(ROUND_STORAGE_KEY, JSON.stringify({
+      round: state.round,
+      skipped: state.skipped,
+      after: state.after,
+    }))
   } catch (e) {
-    // 配额满 / 隐私模式：不影响本次会话的跳过（内存里仍然有效）
-    console.warn('[review] 保存本机跳过记录失败（仅影响下次打开）：', e?.message || e)
+    // 配额满 / 隐私模式：不影响本次会话（内存里仍然有效），只是下次打开会回队首
+    console.warn('[review] 保存本机断点失败（仅影响下次打开）：', e?.message || e)
   }
+}
+
+/** 一条队列条目的排序键 `(quality, recID)`；取不到就是 null */
+function sortKeyOf(item) {
+  return normalizeAfter({ quality: item?.quality, recID: item?.recID })
+}
+
+/** a 是否排在 b 之后（队列序 = quality DESC, recID ASC） */
+function sortKeyAfter(a, b) {
+  if (a.quality !== b.quality) return a.quality < b.quality
+  return a.recID > b.recID
 }
 
 export const useReviewStore = defineStore('review', () => {
@@ -101,21 +150,24 @@ export const useReviewStore = defineStore('review', () => {
   const pendingItems = ref([])
   /** 队列总数（**含**本会话/本机跳过的脸）—— 与侧栏 pendingCount 同一个数 */
   const pendingTotal = ref(0)
-  /** 还要人处理多少条（**不含**跳过）—— 进度文案里的"剩余"用它 */
-  const pendingRemaining = ref(0)
   /**
-   * 取页用的页码。**恒为 1**（保留导出只为兼容）：新的取页方式是
-   * 「page=1 + 把手上已有的脸作为排除集发过去」，不靠 offset 往后翻，
-   * 理由见 `fetchPending()` 的注释。
+   * 服务端算的「**断点之后**还剩多少条待确认」—— 不含手里缓冲里没处理的那些。
+   * 进度文案显示的「剩余」由 `remaining` 再加上缓冲条数合成（见那里的注释）。
+   */
+  const pendingAfterRemaining = ref(0)
+  /**
+   * 取页用的页码。**恒为 1**（保留导出只为兼容）：取页靠的是游标
+   * `afterQuality/afterRecID`，不靠 offset 往后翻，理由见 `fetchPending()`。
    */
   const pendingPage = ref(1)
   /** 当前处理到第几条（0 起）。确认/跳过会把该条从本地摘掉，游标不动 = 自动前进 */
   const cursor = ref(0)
   const pendingLoading = ref(false)
   /**
-   * 续取游标 `{quality, recID}`：上一页最后一条的排序键，补页时原样发回去。
-   * 为什么不是"排除手里已有的"：排除集有 500 条上限，跳过多了就会开始重复
-   * （详见 `fetchPending()` 的注释）。
+   * 取页游标 `{quality, recID}`：这一批的最后一条，补页时原样发回去。
+   * 与「本机断点」（roundState.after）**不是一回事**：
+   *   · 这个只活在内存里，决定"下一批从哪取"；
+   *   · 断点写 localStorage，决定"刷新后从哪续看"，且只推进到**已处理**的那条。
    */
   const pendingAfter = ref(null)
   /** 服务端说「没有更多了」——避免空翻 */
@@ -126,23 +178,14 @@ export const useReviewStore = defineStore('review', () => {
   const busyFaceCode = ref('')
 
   /**
-   * 「跳过」过的 faceCode —— **跳过 = 排到队列最后**，不是"不再看"。
-   * ---------------------------------------------------------------
-   * 跳过**不写库**（永久排除是「陌生人」，那是另一件事），只是让这些脸
-   * 排到所有没跳过的之后。这份集合直接作为 `excludeFaceCodes` 发给服务端，
-   * 由它一次扫描就排除掉（旧实现是"取回来再本地重排 + 串行补页"，实测一次
-   * 点击 11 页 = 3 秒多）。
-   *
-   * 跨会话：存 localStorage（见 DEFERRED_STORAGE_KEY 的注释）。刷新/重开浏览器
-   * 之后跳过的脸仍然排到最后，直到用户点「重新显示已跳过的 N 条」。
-   * ⚠️ 它**不是**"永久排除"：那件事必须写库（陌生人 / 未知），入口在改判浮层。
+   * 本轮状态：`{round, after, skipped}`，存本机（见 ROUND_STORAGE_KEY 的注释）。
+   * 跳过只让 `skipped` +1、把 `after` 推进到那条，**不保存任何 faceCode 列表**。
    */
-  const deferredCodes = ref(readDeferredCodes())
-  const deferredSet = computed(() => new Set(deferredCodes.value))
-  /** 本地记录条数（含已经不在队列里的历史项）—— 决定"要不要显示重看入口" */
-  const deferredCount = computed(() => deferredCodes.value.length)
-  /** 其中**此刻仍然待确认**的条数（服务端算的，进度文案与按钮数用它） */
-  const deferredPending = ref(0)
+  const roundState = ref(readRoundState())
+  /** 第几轮（第 2 轮起 = 只看上一轮跳过的那些） */
+  const roundNo = computed(() => roundState.value.round)
+  /** 本轮已经跳过多少条（进度文案用；不保存具体是哪些） */
+  const roundSkipped = computed(() => roundState.value.skipped)
 
   // ---- Tab2 我不同意 ----
   const disputedGroups = ref([])
@@ -170,17 +213,24 @@ export const useReviewStore = defineStore('review', () => {
 
   const current = computed(() => pendingItems.value[cursor.value] || null)
   /**
-   * 还要人处理多少条（= 总数 - 跳过里仍待确认的）。
+   * 还要人处理多少条 = 「断点之后的条数」+「手里还没处理的缓冲条数」。
    *
    * ⚠️ 三个数**各有各的用途，不能互相顶替**（R17b 明确分家）：
-   *    `pendingTotal`    队列总数，含跳过的 —— 与侧栏「待确认」角标同一个数；
-   *    `remaining`（本处）不含跳过的 —— 进度文案"剩余 N 条"，
+   *    `pendingTotal`    队列总数，**含**本轮跳过的 —— 与侧栏「待确认」角标同一个数；
+   *    `remaining`（本处）**不含**本轮跳过的 —— 进度文案"剩余 N 条"，
    *                      它必须能真的被点到 0，否则进度是个谎；
-   *    `doneCount`       本次会话已处理条数，只用于"本次已处理 N 条"文案。
-   *    旧写法 `pendingTotal - doneCount` 是错的：pendingTotal 已经是服务端
-   *    的**最新**总数（写接口回带），再减一次就是双重扣减（一次掉 2）。
+   *    `doneCount`       本次会话**确认/改判**过的条数（跳过不算）。
+   *
+   * 为什么是"服务端游标计数 + 缓冲条数：
+   *   服务端数的是严格排在**取页游标**之后的行；而手里缓冲里的那几条
+   *   仍然待确认、且排在游标之前，不加上就会让进度提前归零。
+   *   确认/跳过都会把条目从缓冲里摘掉，于是这个数自然递减 ——
+   *   不再需要"总数 - 跳过数"这种要前端上报整份跳过集的老口径。
    */
-  const remaining = computed(() => Math.max(0, pendingRemaining.value))
+  const remaining = computed(() => {
+    const buffered = Math.max(0, pendingItems.value.length - cursor.value)
+    return Math.max(0, pendingAfterRemaining.value + buffered)
+  })
 
   /** 角标取值（接口还没接上时为 0，侧栏显示「0」而不是隐藏按钮） */
   function badgeOf(tabName) {
@@ -203,26 +253,27 @@ export const useReviewStore = defineStore('review', () => {
   /**
    * 取一页待确认。两条路径，**不要混用**：
    *
-   *   reset / 队首（首屏、刷新、「重新显示已跳过的」）：page=1 + 把**跳过集**发去排除；
+   *   reset（首屏、刷新、「开始下一轮/从头再看」）：从**本机断点**续取；
    *   补页（低水位）：带 `afterQuality / afterRecID` 游标，服务端只返回**严格排在它之后**的行。
    *
-   * 为什么补页必须用游标（R17b 的教训，实测复现过）
-   * --------------------------------------------
-   *   旧实现是"把手上已有的脸也一并发去排除"，靠这个保证不重复。
-   *   但排除集有 500 条上限：跳过积累到几百条后，缓冲被挤出排除集，
-   *   服务端把同一批 20 张原样返回 —— 用户就**一直在那 20 张里循环**。
-   *   游标只要一个 (quality, recID)，与跳过多少条无关，天然不重不漏。
+   * 为什么只用游标、不再发「排除集」（本次改版的核心）
+   * ------------------------------------------------
+   *   旧实现把跳过的 faceCode 拼进 `excludeFaceCodes` 发给服务端排除。
+   *   但那是 GET query，撞上 h11 的 16KB 请求头上限，本地只能留 **300 条**；
+   *   超了 FIFO 丢弃，被丢掉的脸下次从队首取页时又回来 —— 用户看到的就是
+   *   「翻几十页都在重复」。游标只要一个 (quality, recID)，与跳过多少条无关，
+   *   也不存在任何容量上限。
    *
-   * ⚠️ 「还有没有下一页」看 `exhausted`，不看 `items.length < total`
-   *    （有排除集时后者永远成立，会无限翻页）。`scanCapped` 只表示
-   *    "这次扫到上限先停、游标已推进"，**不是**到头了。
+   * ⚠️ 「还有没有下一页」看 `exhausted`，不看 `items.length < total`。
+   *    `scanCapped` 只表示"这次扫到上限先停、游标已推进"，**不是**到头了。
    */
   async function fetchPending({ reset = false, silent = false } = {}) {
     if (reset) {
       pendingPage.value = 1
       cursor.value = 0
       pendingExhausted.value = false
-      pendingAfter.value = null
+      // 断点在本机：刷新/重开后从这里续看，不回到队首重来
+      pendingAfter.value = roundState.value.after
     } else if (pendingExhausted.value || pendingFetching.value) {
       return null
     }
@@ -233,15 +284,10 @@ export const useReviewStore = defineStore('review', () => {
         page: 1,
         size: PENDING_PAGE_SIZE,
         topN: 5,
-        // 只为算「剩余」：跳过的脸不用人再处理了（手里已有的不算，见后端说明）
-        skippedFaceCodes: [...deferredCodes.value],
       }
       if (pendingAfter.value) {
         params.afterQuality = pendingAfter.value.quality
         params.afterRecID = pendingAfter.value.recID
-      } else {
-        // 队首取页：把跳过集排除掉，否则刚跳过的脸立刻又冒出来
-        params.excludeFaceCodes = [...deferredCodes.value]
       }
       const data = await getPending(params)
       const list = data?.items ?? []
@@ -249,16 +295,18 @@ export const useReviewStore = defineStore('review', () => {
         pendingItems.value = list
       } else {
         // 去重是**防御**：正常游标不会给重复，但一旦给了，本地就会出现
-        // 同一张脸的两张卡（跳过一张还有一张顶着）——那正是本次要修的体感 bug
+        // 同一张脸的两张卡（跳过一张还有一张顶着）——那正是体感 bug 的来源
         const seen = new Set(pendingItems.value.map((one) => one?.faceCode))
         const fresh = list.filter((one) => one?.faceCode && !seen.has(one.faceCode))
         pendingItems.value = [...pendingItems.value, ...fresh]
       }
       pendingTotal.value = Number(data?.total ?? pendingTotal.value) || 0
-      // 「剩余」由服务端给（总数 - 跳过里仍待确认的）：
-      // 前端自己算得知道"发过去的哪些其实已经不在队列里"，那是瞎猜。
-      pendingRemaining.value = Number(data?.remaining ?? pendingTotal.value) || 0
-      deferredPending.value = Number(data?.excludedPending ?? 0) || 0
+      // 「剩余」基线 = **取页游标之后**还剩多少条。
+      // ⚠️ 必须减去这一批的条数：`data.remaining` 是相对**请求时**的游标数的，
+      //    而这批已经取出来了，取完之后的新游标（= 末条的排序键）之后
+      //    只剩 `remaining - list.length` 条。不减就会把这 20 条数两次，
+      //    表现是「剩余」永远比实际多一页、走到最后也归不了零。
+      pendingAfterRemaining.value = Math.max(0, (Number(data?.remaining ?? 0) || 0) - list.length)
       pendingAfter.value = data?.nextRecID === null || data?.nextRecID === undefined
         ? null
         : { quality: data.nextQuality, recID: data.nextRecID }
@@ -300,25 +348,71 @@ export const useReviewStore = defineStore('review', () => {
     const gone = new Set((codes || []).filter(Boolean))
     if (!gone.size) return
     const before = pendingItems.value.length
+    // 摘掉之前先记下这批条目的排序键：本机断点要推进到它们里**队列序最靠后**
+    // 的那条，否则刷新后会从头再来，把已经处理过的脸又问一遍。
+    const removedItems = pendingItems.value.filter((item) => gone.has(item?.faceCode))
     pendingItems.value = pendingItems.value.filter((item) => !gone.has(item?.faceCode))
     const removed = before - pendingItems.value.length
     if (countAsDone) doneCount.value += removed
+    advanceRoundCursor(removedItems, pendingItems.value)
     // 游标不动：被摘掉的正是它指向的那条，后面的自然顶上。
     // 只有"摘到比游标还靠前/摘空了"才需要夹住，避免 current 变成 undefined 而不自知。
     if (cursor.value > pendingItems.value.length) cursor.value = pendingItems.value.length
   }
 
   /**
-   * 写接口回带的 pendingCount 就是队列的最新总数，顺手同步两个进度数。
+   * 把本机断点推进到「**所有更靠前的条目都已处理**」的那个位置。
    *
-   * 「剩余」这里只能**推定**：总数减掉上次取页时得知的"跳过里仍待确认"的条数。
-   * 严格说那批数字在写操作之后可能又变了（跳过的脸也可能被别处处理掉），
-   * 但差一条的进度不会误导用户 —— 下一次取页（低水位补页）就会拿到准确值。
+   * ⚠️ 不能简单取"已处理里队列序最靠后的一条"
+   * -------------------------------------------
+   *   一页 20 条在**界面上**按相似度排，在**队列里**按 (quality, recID) 排，
+   *   两个顺序不同。用户顺着界面处理掉前 5 条，这 5 条在队列序里可能散布整页。
+   *   若把断点直接推到其中队尾那条，刷新后中间那些**还没显示过**的脸会被整段
+   *   跳过（它们仍在队列里，却要等到第 2 轮才出现 —— 而这种"丢条"不报错）。
+   *
+   *   所以断点只推进到 `min(还没处理的条目的排序键)` 之前：
+   *     · 缓冲里还有未处理 -> 只接受**严格早于**其中最早那条的已处理项；
+   *     · 缓冲已清空      -> 整页都处理过了，推进到取页游标（= 这批最后一条）。
+   *   只进不退：退一步就是"处理过的脸又冒出来"。
+   */
+  function advanceRoundCursor(removedItems, remainItems) {
+    const floor = minSortKey(remainItems)
+    const candidates = (removedItems || []).map(sortKeyOf).filter(Boolean)
+    // 缓冲清空了 = 整页都已处理，断点可以安全地走到取页游标。
+    // 先归一化：游标里的 quality 若为空（极端边角）比较大小没有意义。
+    const tail = normalizeAfter(pendingAfter.value)
+    if (!floor && tail) candidates.push(tail)
+    let best = roundState.value.after
+    for (const key of candidates) {
+      if (best && !sortKeyAfter(key, best)) continue      // 只进不退
+      if (floor && !sortKeyAfter(floor, key)) continue    // 不越过还没处理的
+      best = key
+    }
+    if (best === roundState.value.after) return
+    roundState.value = { ...roundState.value, after: best }
+    writeRoundState(roundState.value)
+  }
+
+  /** 一组条目里队列序最靠前的排序键（空 = null） */
+  function minSortKey(items) {
+    let best = null
+    for (const one of (items || [])) {
+      const key = sortKeyOf(one)
+      if (key && (!best || sortKeyAfter(best, key))) best = key
+    }
+    return best
+  }
+
+  /**
+   * 写接口回带的 pendingCount 就是队列的最新总数，顺手同步。
+   *
+   * ⚠️ 这里**不要**再算「剩余」：它是 `pendingAfterRemaining + 缓冲条数` 的
+   *    computed，确认/改判把条目摘出缓冲后自然递减 —— 再减一次就是双重扣减
+   *    （旧实现踩过：一次操作进度掉 2）。
    */
   function syncPendingTotal(data) {
     if (data?.pendingCount === undefined) return
     pendingTotal.value = Math.max(0, Number(data.pendingCount) || 0)
-    pendingRemaining.value = Math.max(0, pendingTotal.value - Math.max(0, deferredPending.value))
   }
 
   async function fetchDisputed({ reset = true } = {}) {
@@ -449,24 +543,21 @@ export const useReviewStore = defineStore('review', () => {
   }
 
   /**
-   * 跳过：**把这一条排到队列最后**（不是"不看了"——它仍在待确认里，
-   * 只是排到所有没跳过的脸之后）。只改前端会话状态，**不写库**。
+   * 跳过：**本轮先放一放**（本轮不再出现，整轮走完后再集中处理）。
+   * 只改本机状态，**零请求、不写库**。
    *
-   * 实现：把 faceCode 记进排除集 -> 立刻从本地缓冲摘掉（= 看到下一条）-> 低水位补货。
-   * 排除集随下一次取页发给服务端，所以刚跳过的脸不会再被摆到眼前。
+   * 实现：本轮跳过数 +1 -> 从本地缓冲摘掉（= 看到下一条，断点随之推进）-> 低水位补货。
+   * 队列本身按 (quality DESC, recID ASC) 全序，断点之后的条目天然不会再被取到；
+   * 整轮走完时队列里剩下的**恰好**是本轮跳过的那些。
    */
   async function skip() {
     const face = current.value
     if (face?.faceCode) {
-      if (!deferredSet.value.has(face.faceCode)) {
-        // ⚠️ 内存里也必须截断，不能只截存储：这份集合会被拼进 GET query，
-        //    无限增长会让 URL 撞上 h11 的 16KB 请求头上限（超了直接失败，
-        //    前端只看到"补页没反应"）。FIFO：最先跳过的先回来。
-        deferredCodes.value = [...deferredCodes.value, face.faceCode].slice(-DEFERRED_MAX)
-        writeDeferredCodes(deferredCodes.value)
+      roundState.value = {
+        ...roundState.value,
+        skipped: roundState.value.skipped + 1,
       }
-      deferredPending.value = Math.min(deferredCodes.value.length, deferredPending.value + 1)
-      pendingRemaining.value = Math.max(0, pendingRemaining.value - 1)
+      writeRoundState(roundState.value)
       dropLocal([face.faceCode], { countAsDone: false })
     }
     await ensureBuffer()
@@ -474,13 +565,28 @@ export const useReviewStore = defineStore('review', () => {
   }
 
   /**
-   * 「重新显示已跳过的 N 条」：清空跳过记录（内存 + 本机存储），回到队首重来。
-   * ⚠️ 清的是**本机**记录，服务端没存过这份东西，所以不存在"清不干净"。
+   * 开始下一轮：清空断点，从队首重走。
+   *
+   * 一轮结束时队列里剩下的**恰好**是本轮跳过的脸（确认/标陌生人都已离队），
+   * 所以「清空断点 + 从队首取」= 只看这些跳过的，**不需要保存任何列表**。
+   * 这也是为什么跳过可以无上限：轮次推进靠的是"队列自己变短"，不是靠记账。
    */
-  async function showDeferred() {
-    deferredCodes.value = []
-    deferredPending.value = 0
-    writeDeferredCodes([])
+  async function startNextRound() {
+    roundState.value = { round: roundState.value.round + 1, after: null, skipped: 0 }
+    writeRoundState(roundState.value)
+    pendingAfterRemaining.value = 0
+    await fetchPending({ reset: true })
+  }
+
+  /**
+   * 从头再看一遍（**不算**新一轮）。
+   * 兜底场景：有新照片以更高 quality 入库，它们排在断点之前、本轮看不到 ——
+   * 想先看这些新脸就从这儿重来。
+   */
+  async function startOver() {
+    roundState.value = { ...roundState.value, after: null, skipped: 0 }
+    writeRoundState(roundState.value)
+    pendingAfterRemaining.value = 0
     await fetchPending({ reset: true })
   }
 
@@ -712,15 +818,13 @@ export const useReviewStore = defineStore('review', () => {
     activeTab,
     pendingItems,
     pendingTotal,
-    pendingRemaining,
     pendingPage,
     cursor,
     pendingLoading,
     pendingExhausted,
     busyFaceCode,
-    deferredCodes,
-    deferredCount,
-    deferredPending,
+    roundNo,
+    roundSkipped,
     disputedGroups,
     disputedTotal,
     disputedPhotoTotal,
@@ -749,7 +853,8 @@ export const useReviewStore = defineStore('review', () => {
     decorateCandidates,
     confirmCandidate,
     skip,
-    showDeferred,
+    startNextRound,
+    startOver,
     ignoreCurrent,
     fix,
     fixWholePhoto,
